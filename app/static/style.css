@@ -30,6 +30,11 @@
       display: flex;
       align-items: baseline;
       justify-content: space-between;
+      /* In a narrow window the tabs and buttons go below the title instead of
+         out of the window: with the Glossary button the row is wider than a
+         phone-sized viewport, and the settings button was pushed off-screen. */
+      flex-wrap: wrap;
+      row-gap: 0.75rem;
       margin-bottom: 2rem;
       border-bottom: 1.5px solid var(--border);
       padding-bottom: 1.25rem;
@@ -70,6 +75,20 @@
     .tab:first-child { border-radius: 4px 0 0 4px; }
     .tab:last-child  { border-radius: 0 4px 4px 0; border-left: none; }
     .tab.active { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+    /* Number of job rows waiting on the New tab; visible from every view. */
+    .tab { white-space: nowrap; }
+    .tab-badge:not(:empty) {
+      display: inline-block;
+      margin-left: 0.4rem;
+      padding: 0 0.35rem;
+      border-radius: 999px;
+      background: var(--text);
+      color: var(--bg);
+      font-size: 0.65rem;
+      line-height: 1.5;
+      letter-spacing: 0;
+      vertical-align: 0.05em;
+    }
 
     /* ── Archive list ── */
     #archive-view { display: none; }
@@ -425,6 +444,114 @@
       font-size: 0.75rem;
     }
 
+    /* ── Jobs ── */
+    .job + .job { margin-top: 1.25rem; }
+    .job-head {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.45rem;
+      min-height: 1.6rem;
+    }
+    .job-name {
+      flex: 1;
+      min-width: 0;
+      font-size: 0.85rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .job-dismiss, .notice-close {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 0.8rem;
+      cursor: pointer;
+      padding: 0.1rem 0.3rem;
+      flex-shrink: 0;
+    }
+    .job-dismiss:hover, .notice-close:hover { color: var(--accent); }
+    .dl-btn.job-open { color: var(--accent); border-color: var(--accent); }
+    .job[data-state="error"] .stage-label,
+    .job[data-state="lost"]  .stage-label { color: #c0392b; }
+    .job[data-state="error"] .progress-fill,
+    .job[data-state="lost"]  .progress-fill { background: var(--muted); }
+    .job-detail {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-top: 0.3rem;
+      overflow-wrap: anywhere;
+    }
+    .job-detail:empty { display: none; }
+    .job-detail a { color: var(--accent); }
+
+    /* ── Notices ── */
+    #notices {
+      position: fixed;
+      right: 1rem;
+      bottom: 1rem;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      max-width: min(24rem, calc(100vw - 2rem));
+    }
+    .notice {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      padding: 0.6rem 0.75rem;
+      background: var(--text);
+      color: var(--bg);
+      border-radius: 5px;
+      font-size: 0.82rem;
+      line-height: 1.4;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.18);
+    }
+    .notice.error { background: #8e2b20; }
+    .notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .notice-action {
+      font-family: inherit;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      background: var(--bg);
+      color: var(--text);
+      border: none;
+      border-radius: 4px;
+      padding: 0.3rem 0.6rem;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .notice .notice-close { color: var(--bg); opacity: 0.7; }
+    .notice .notice-close:hover { color: var(--bg); opacity: 1; }
+
+    /* ── Unsent recordings ── */
+    #recovery-box {
+      border: 1.5px solid #c0392b;
+      border-radius: 5px;
+      background: var(--surface);
+      padding: 0.75rem 0.9rem;
+      margin-bottom: 1.25rem;
+    }
+    .recovery-head {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #c0392b;
+    }
+    .recovery-note { font-size: 0.78rem; color: var(--muted); margin-bottom: 0.35rem; }
+    .recovery-item {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      padding-top: 0.45rem;
+    }
+    .recovery-info { flex: 1; min-width: 12rem; font-size: 0.85rem; }
+    .recovery-item .rec-transcribe { color: var(--accent); border-color: var(--accent); }
+    .recovery-item button:disabled { opacity: 0.4; cursor: not-allowed; }
+
     /* ── Result ── */
     #result-section { display: none; margin-top: 1.75rem; }
 
@@ -478,6 +605,7 @@
 
     /* ── Transcript ── */
     #transcript { border-top: 1.5px solid var(--border); }
+    .transcript-empty { padding: 1.5rem 0; color: var(--muted); font-size: 0.9rem; }
 
     .turn {
       display: grid;
@@ -489,6 +617,12 @@
       border-radius: 3px;
     }
     .turn:hover { background: rgba(0,0,0,0.025); margin: 0 -0.5rem; padding: 0.85rem 0.5rem; }
+    /* A row is one paragraph. Paragraphs of one speaker's block sit closer
+       together and have no rule between them; the rule marks a change of
+       speaker. (The hover rule above sets all four paddings, hence the
+       repeats.) */
+    .turn.has-more, .turn.has-more:hover { border-bottom-color: transparent; padding-bottom: 0.3rem; }
+    .turn.same-speaker, .turn.same-speaker:hover { padding-top: 0.3rem; }
 
     .turn-meta { padding-top: 0.15rem; cursor: pointer; }
 
@@ -536,6 +670,24 @@
     .SPEAKER_03 .turn-speaker { color: var(--s3); }
     .SPEAKER_04 .turn-speaker { color: var(--s4); }
 
+    /* A listener's short interjection ("Mhm.") inside someone else's
+       paragraph: in place, bracketed, with its speaker in that speaker's
+       colour. The class on the span itself decides the colour - the paragraph
+       around it carries the other speaker's class. */
+    .inline-turn::before { content: "["; color: var(--muted); }
+    .inline-turn::after  { content: "]"; color: var(--muted); }
+    .inline-speaker {
+      font-size: 0.68rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+    }
+    .inline-turn.SPEAKER_00 > .inline-speaker { color: var(--s0); }
+    .inline-turn.SPEAKER_01 > .inline-speaker { color: var(--s1); }
+    .inline-turn.SPEAKER_02 > .inline-speaker { color: var(--s2); }
+    .inline-turn.SPEAKER_03 > .inline-speaker { color: var(--s3); }
+    .inline-turn.SPEAKER_04 > .inline-speaker { color: var(--s4); }
+
     /* ── Speaker legend ── */
     #speaker-legend {
       display: flex;
@@ -573,7 +725,9 @@
       text-transform: uppercase;
       letter-spacing: 0.07em;
       color: var(--text);
-      width: 9ch;
+      /* Fits "SPEAKER 02" in spaced capitals: cut short, the default names
+         are all the same. */
+      width: 12ch;
       min-width: 6ch;
     }
     .chip-input:focus { border-bottom: 1px solid var(--accent); }
@@ -756,6 +910,15 @@
       flex-shrink: 0;
     }
     .eye-btn:hover { color: var(--accent); border-color: var(--accent); }
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+      color: var(--accent);
+      text-decoration: underline;
+      cursor: pointer;
+    }
     .settings-actions {
       display: flex;
       align-items: center;
@@ -806,6 +969,121 @@
       text-align: right;
     }
 
+    /* ── Glossary ── */
+    /* Looks like the settings button beside it, with a word for a label. */
+    .glossary-btn {
+      font-family: inherit;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      line-height: 1.7;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 4px;
+      padding: 0.25rem 0.55rem;
+      cursor: pointer;
+      transition: color 0.15s, background 0.15s, border-color 0.15s;
+    }
+    .glossary-btn:hover { color: var(--accent); border-color: var(--accent); }
+    #glossary-overlay {
+      position: fixed; inset: 0;
+      background: rgba(45, 42, 38, 0.45);
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .glossary-panel {
+      width: min(680px, calc(100vw - 2rem));
+      max-height: calc(100vh - 2rem);
+      overflow-y: auto;
+    }
+    .glossary-intro {
+      font-size: 0.8rem;
+      line-height: 1.5;
+      color: var(--muted);
+      margin: 0 0 1rem;
+    }
+    .glossary-entry {
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto auto;
+      gap: 0.4rem;
+      align-items: center;
+      margin-bottom: 0.4rem;
+    }
+    .glossary-entry input {
+      min-width: 0;
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 4px;
+      padding: 0.35rem 0.55rem;
+      font-family: inherit;
+      font-size: 0.85rem;
+      color: var(--text);
+    }
+    .glossary-entry input:focus { outline: none; border-color: var(--accent); }
+    .glossary-entry.not-sent .g-term { border-style: dashed; }
+    .glossary-entry-note {
+      grid-column: 1 / -1;
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-top: -0.2rem;
+    }
+    .glossary-cols {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      /* Same columns as the rows below; the last two stay empty. */
+      grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 6.2rem;
+    }
+    #glossary-add { margin-top: 0.75rem; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; }
+    #glossary-add-btn { color: var(--accent); border-color: var(--accent); }
+    .glossary-head {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 1.1rem 0 0.4rem;
+    }
+    #glossary-hits {
+      border: 1.5px solid var(--border);
+      border-radius: 5px;
+      background: var(--surface);
+      padding: 0.6rem 0.9rem 0.7rem;
+      margin-bottom: 1.1rem;
+    }
+    #glossary-hits .glossary-head { margin-top: 0; }
+    .glossary-pair { padding: 0.3rem 0; font-size: 0.85rem; }
+    .pair-line { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+    .pair-what { flex: 1; min-width: 12rem; overflow-wrap: anywhere; }
+    .pair-what .pair-form { text-decoration: line-through; text-decoration-color: var(--muted); }
+    .pair-what .pair-term { font-weight: 600; }
+    .pair-counts { font-size: 0.75rem; color: var(--muted); }
+    .pair-detail {
+      margin: 0.4rem 0 0.3rem;
+      padding: 0.5rem 0.7rem;
+      border-left: 2px solid var(--accent);
+      background: var(--bg);
+    }
+    .pair-example { font-size: 0.82rem; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+    .pair-example mark { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--text); }
+    .pair-where { font-size: 0.75rem; color: var(--muted); margin-top: 0.3rem; }
+    .pair-note { font-size: 0.75rem; color: var(--accent); margin-top: 0.3rem; }
+    .pair-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
+    .pair-actions .pair-replace-here,
+    .pair-actions .pair-replace-all { color: var(--accent); border-color: var(--accent); }
+    .pair-actions button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .glossary-replacement {
+      display: flex; align-items: center; gap: 0.5rem;
+      font-size: 0.82rem; padding: 0.2rem 0;
+    }
+    .glossary-replacement span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    /* A word the glossary replaced: marked, so the reader can tell it is not
+       what the recogniser wrote (the title holds the original). */
+    .turn-text .w.replaced { border-bottom: 1px dotted var(--muted); }
+
     /* ── Summary panel ── */
     #summary-section {
       border: 1.5px solid var(--border);
@@ -838,8 +1116,29 @@
       line-height: 1.65;
       color: var(--text);
     }
-    #summary-content ul { padding-left: 1.1rem; margin: 0; }
-    #summary-content li { margin-bottom: 0.25rem; }
+    #summary-content ul, #summary-content ol { padding-left: 1.1rem; margin: 0; }
+    #summary-content ol { padding-left: 1.5rem; }
+    #summary-content li { margin-bottom: 0.45rem; }
+    #summary-content li > ul, #summary-content li > ol { margin-top: 0.25rem; }
+    #summary-content p, #summary-content blockquote, #summary-content pre { margin-bottom: 0.6rem; }
+    #summary-content h3, #summary-content h4, #summary-content h5 {
+      font-size: 0.9rem; font-weight: 600; margin: 0.9rem 0 0.3rem;
+    }
+    #summary-content > :first-child { margin-top: 0; }
+    #summary-content > :last-child { margin-bottom: 0; }
+    #summary-content blockquote { border-left: 2px solid var(--border); padding-left: 0.7rem; }
+    #summary-content pre { white-space: pre-wrap; font-size: 0.8rem; }
+    #summary-content hr { border: none; border-top: 1px solid var(--border); margin: 0.8rem 0; }
+    #summary-content, #summary-error { overflow-wrap: anywhere; }
+    .summary-quote { font-size: 0.82rem; line-height: 1.5; color: #6b6257; }
+    .summary-who::before { content: '— '; }
+    .summary-note { font-size: 0.8rem; font-style: italic; color: #6b6257; }
+    #summary-content > .summary-note:last-child { margin-top: 0.8rem; }
+    button.summary-time {
+      border: none; background: none; padding: 0 0.1rem; cursor: pointer;
+      font: inherit; font-variant-numeric: tabular-nums; color: var(--accent);
+    }
+    button.summary-time:hover { text-decoration: underline; }
     .summary-loading {
       display: flex;
       align-items: center;

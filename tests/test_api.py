@@ -18,7 +18,7 @@ from app import db as db_module
 from app import main as main_module
 from app.services.exceptions import ProviderUnavailableError
 
-from .conftest import SAMPLE_SEGMENTS
+from .conftest import BASE_URL, SAMPLE_SEGMENTS
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -52,6 +52,47 @@ class TestArchive:
     async def test_archive_get_missing_returns_404(self, client):
         r = client.get("/archive/nope")
         assert r.status_code == 404
+
+    async def test_archive_get_carries_the_reading_layout(self, client):
+        # A monologue with a pause in it and a listener's "Mhm.": stored as
+        # three speaker turns, laid out as one block of two paragraphs.
+        def turn(speaker, tokens, start, pause_before=None):
+            words, t = [], start
+            for k, token in enumerate(tokens):
+                if k == pause_before:
+                    t += 2.0
+                words.append({"word": " " + token, "start": round(t, 2), "end": round(t + 0.3, 2), "speaker": speaker})
+                t += 0.4
+            return {"speaker": speaker, "start": words[0]["start"], "end": words[-1]["end"],
+                    "text": "".join(w["word"] for w in words).strip(), "words": words}
+
+        first = [f"a{k}" for k in range(15)] + ["ende."]
+        second = ["B0"] + [f"b{k}" for k in range(1, 19)] + ["schluss."]
+        segments = [
+            turn("SPEAKER_00", ["Also", "wir", "fangen", "an", "und"], 0.0),
+            turn("SPEAKER_01", ["Mhm."], 2.1),
+            turn("SPEAKER_00", first + second, 2.6, pause_before=len(first)),
+        ]
+        await db_module.save_transcription("a", "talk.mp3", segments)
+
+        body = client.get("/archive/a").json()
+
+        assert body["segments"] == segments              # stored turns, untouched
+        (block,) = body["layout"]
+        assert block["speaker"] == "SPEAKER_00" and block["start"] == 0.0
+        assert [p["runs"] for p in block["paragraphs"]] == [
+            [{"segment": 0, "from": 0, "to": 5, "speaker": "SPEAKER_00"},
+             {"segment": 1, "from": 0, "to": 1, "speaker": "SPEAKER_01"},
+             {"segment": 2, "from": 0, "to": 16, "speaker": "SPEAKER_00"}],
+            [{"segment": 2, "from": 16, "to": 36, "speaker": "SPEAKER_00"}],
+        ]
+        assert block["paragraphs"][1]["start"] == segments[2]["words"][16]["start"]
+        # The layout is derived per request: the stored row holds only the turns.
+        assert (await db_module.get_archive_entry("a")).get("layout") is None
+
+    async def test_archive_get_lays_out_an_entry_without_segments(self, client):
+        await db_module.save_transcription("a", "noise.mp3", [])
+        assert client.get("/archive/a").json()["layout"] == []
 
 
 # ── /archive/{id}/audio ───────────────────────────────────────────────────────
@@ -124,6 +165,28 @@ class TestArchiveDownload:
         await _insert_entry("a")
         r = client.get("/archive/a/download/md")
         assert "**SPEAKER_00**" in r.text
+
+    async def test_downloads_follow_the_reading_layout(self, client):
+        # A listener's "Mhm." inside a running turn is exported in place, not
+        # as three separate turns.
+        def turn(speaker, text, start):
+            words = [{"word": " " + t, "start": start + 0.4 * k, "end": start + 0.4 * k + 0.3, "speaker": speaker}
+                     for k, t in enumerate(text.split())]
+            return {"speaker": speaker, "start": words[0]["start"], "end": words[-1]["end"],
+                    "text": text, "words": words}
+
+        await db_module.save_transcription("a", "talk.mp3", [
+            turn("SPEAKER_00", "Wir fangen jetzt an und", 0.0),
+            turn("SPEAKER_01", "Mhm.", 2.1),
+            turn("SPEAKER_00", "machen dann gleich weiter.", 2.6),
+        ])
+        assert client.get("/archive/a/download/txt").text == \
+            "SPEAKER_00: Wir fangen jetzt an und [SPEAKER_01: Mhm.] machen dann gleich weiter."
+        assert client.get("/archive/a/download/md").text == \
+            "**SPEAKER_00** `00:00`: Wir fangen jetzt an und *(SPEAKER_01: Mhm.)* machen dann gleich weiter."
+        assert [p["text"] for p in client.get("/archive/a/download/json").json()["paragraphs"]] == \
+            ["Wir fangen jetzt an und machen dann gleich weiter."]
+        assert client.get("/archive/a/download/srt").text.count("-->") == 3
 
     async def test_download_unknown_format_returns_400(self, client):
         await _insert_entry("a")
@@ -228,6 +291,54 @@ class TestSettings:
         body = client.get("/settings").json()
         assert body["provider"] == "lmstudio"
 
+    async def test_saving_local_provider_keeps_stored_api_key(self, client):
+        """The exact body the settings dialog posts with a local provider
+        selected. It used to delete the cloud key from the keychain."""
+        await db_module.save_settings("anthropic", "", "claude-sonnet-4-6", "sk-stored")
+        r = client.post("/settings", json={
+            "provider": "lmstudio", "base_url": "http://localhost:1234", "model": "local-model",
+            "api_key": "", "prompt_style": "meeting", "custom_prompt": "",
+        })
+        assert r.status_code == 200
+        assert client.get("/settings").json()["api_key_set"] is True
+        assert (await db_module.get_settings())["api_key"] == "sk-stored"
+        assert (await db_module.get_settings())["provider"] == "lmstudio"
+
+    @pytest.mark.parametrize("extra", [
+        {},                                   # field omitted (dialog: key untouched)
+        {"api_key": ""},                      # blank field
+        {"api_key": None},                    # null must not become the string "None"
+        {"api_key": 0},
+        {"clear_api_key": False},
+        {"clear_api_key": "true"},            # only a real JSON true clears
+        {"clear_api_key": 1},
+        {"api_key": "", "clear_api_key": None},
+        {"api_key": "   \n"},                 # nothing but whitespace is no key
+    ])
+    async def test_stored_api_key_survives_any_save_that_does_not_ask_to_clear(self, client, extra):
+        await db_module.save_settings("anthropic", "", "claude-sonnet-4-6", "sk-stored")
+        r = client.post("/settings", json={"provider": "openai", "model": "gpt-4.1", "base_url": ""} | extra)
+        assert r.status_code == 200
+        assert (await db_module.get_settings())["api_key"] == "sk-stored"
+
+    async def test_new_api_key_replaces_stored_one(self, client):
+        await db_module.save_settings("anthropic", "", "claude-sonnet-4-6", "sk-stored")
+        client.post("/settings", json={"provider": "anthropic", "api_key": "sk-new"})
+        assert (await db_module.get_settings())["api_key"] == "sk-new"
+
+    async def test_pasted_api_key_is_stored_without_surrounding_whitespace(self, client):
+        client.post("/settings", json={"provider": "anthropic", "api_key": "  sk-pasted\n"})
+        assert (await db_module.get_settings())["api_key"] == "sk-pasted"
+
+    async def test_clear_api_key_flag_removes_stored_key(self, client):
+        await db_module.save_settings("anthropic", "", "claude-sonnet-4-6", "sk-stored")
+        r = client.post("/settings", json={"provider": "anthropic", "api_key": "", "clear_api_key": True})
+        assert r.status_code == 200
+        assert client.get("/settings").json()["api_key_set"] is False
+        assert (await db_module.get_settings())["api_key"] == ""
+        # The other settings were saved as usual.
+        assert (await db_module.get_settings())["provider"] == "anthropic"
+
     async def test_test_endpoint_uses_saved_key_when_blank(self, client, monkeypatch):
         """If the client sends an empty api_key, the test should fall back to the saved one."""
         await db_module.save_settings("anthropic", "", "claude-sonnet-4-6", "sk-stored")
@@ -275,21 +386,35 @@ class TestSettings:
 # ── /models ───────────────────────────────────────────────────────────────────
 
 class TestModels:
-    def test_anthropic_models_hardcoded(self, client):
-        r = client.post("/models", json={"provider": "anthropic"})
-        models = r.json()["models"]
-        assert len(models) > 0
-        assert any("claude" in m for m in models)
+    @pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+    def test_cloud_models_without_a_key_are_built_in(self, client, provider):
+        body = client.post("/models", json={"provider": provider}).json()
+        assert body["models"] == main_module.CLOUD_MODELS[provider]
+        assert body["default"] in body["models"]
 
-    def test_openai_models_hardcoded(self, client):
-        r = client.post("/models", json={"provider": "openai"})
-        models = r.json()["models"]
-        assert any("gpt" in m for m in models)
+    @pytest.fixture
+    def asked_with(self, monkeypatch):
+        """The (provider, key) pairs model lists were requested with."""
+        calls = []
 
-    def test_gemini_models_hardcoded(self, client):
-        r = client.post("/models", json={"provider": "gemini"})
-        models = r.json()["models"]
-        assert any("gemini" in m for m in models)
+        async def fake(provider, api_key):
+            calls.append((provider, api_key))
+            return {"models": []}
+        monkeypatch.setattr(main_module, "list_cloud_models", fake)
+        return calls
+
+    async def test_cloud_models_use_the_typed_key_before_the_stored_one(self, client, asked_with):
+        await db_module.save_settings("openai", "", "", "sk-stored")
+        client.post("/models", json={"provider": "openai", "api_key": " sk-typed "})
+        client.post("/models", json={"provider": "openai"})
+        assert asked_with == [("openai", "sk-typed"), ("openai", "sk-stored")]
+
+    async def test_stored_key_is_not_sent_to_another_provider(self, client, asked_with):
+        """Clicking through the provider tiles asks for each one's models."""
+        await db_module.save_settings("openai", "", "", "sk-stored")
+        client.post("/models", json={"provider": "gemini"})
+        client.post("/models", json={"provider": "anthropic"})
+        assert asked_with == [("gemini", ""), ("anthropic", "")]
 
     @respx.mock
     def test_lmstudio_fetches_live_models(self, client):
@@ -364,30 +489,27 @@ class TestModels:
 # ── /summarize/{id} ──────────────────────────────────────────────────────────
 
 class FakeSummarizer:
-    def __init__(self, tokens=None, raises=None, per_call_tokens=None):
-        """
-        Args:
-            tokens: tokens yielded on every call
-            raises: exception raised on call
-            per_call_tokens: list of token-lists; one list consumed per call
-        """
+    """Answers with `tokens`, or raises. The run itself, with its prompts,
+    parts and answers of all kinds, is tested in test_summarize.py."""
+    cut_off = False
+    max_context = None
+
+    def __init__(self, tokens=None, raises=None):
         self._tokens = tokens or []
         self._raises = raises
-        self._per_call = list(per_call_tokens) if per_call_tokens else None
         self.prompts_seen: list[str] = []
 
     def provider_name(self) -> str:
         return "fake/test"
 
-    async def stream_chat(self, prompt: str) -> AsyncGenerator[str, None]:
+    async def context_window(self):
+        return None
+
+    async def stream_chat(self, prompt: str, schema=None) -> AsyncGenerator[str, None]:
         self.prompts_seen.append(prompt)
         if self._raises is not None:
             raise self._raises
-        if self._per_call is not None:
-            batch = self._per_call.pop(0) if self._per_call else []
-        else:
-            batch = self._tokens
-        for t in batch:
+        for t in self._tokens:
             yield t
 
 
@@ -398,42 +520,53 @@ def _parse_sse(text: str):
             yield json.loads(line[6:])
 
 
+NOTES = json.dumps({"overview": "Two people greet.", "points": [
+    {"topic": "Greeting", "text": "They say hello.", "t": "[00:03]", "quote": "Hi, how are you"}]})
+
+
 class TestSummarize:
     async def test_summarize_missing_entry_returns_404(self, client, monkeypatch):
         monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: FakeSummarizer())
         r = client.get("/summarize/missing")
         assert r.status_code == 404
 
-    async def test_summarize_streams_tokens_and_done(self, client, monkeypatch):
+    async def test_built_in_style_ends_with_a_structured_summary_and_stores_it(self, client, monkeypatch):
         await _insert_entry("a")
-        monkeypatch.setattr(
-            main_module, "get_summarizer",
-            lambda cfg: FakeSummarizer(tokens=["Hello", " world"]),
-        )
-        r = client.get("/summarize/a")
-        events = list(_parse_sse(r.text))
-        kinds = [e["type"] for e in events]
-        assert kinds == ["token", "token", "done"]
-        assert events[-1]["summary"] == "Hello world"
+        monkeypatch.setattr(main_module, "get_summarizer",
+                            lambda cfg: FakeSummarizer(tokens=[NOTES[:40], NOTES[40:]]))
+        events = list(_parse_sse(client.get("/summarize/a").text))
+        # The raw JSON never reaches the page.
+        assert {e["type"] for e in events} == {"stage", "done"}
+        summary = events[-1]["summary"]
+        assert summary["sections"][0]["items"][0]["quote"] == "Hi, how are you?"
+        assert summary["sections"][0]["items"][0]["start"] == 3.0
 
-    async def test_summarize_persists_summary_to_db(self, client, monkeypatch):
+        assert (await db_module.get_archive_entry("a"))["summary"] == summary
+        assert client.get("/archive/a").json()["summary"] == summary
+        assert client.get("/summary/a").json() == {"summary": summary}
+        assert client.get("/archive").json()[0]["has_summary"] == 1
+
+    async def test_custom_prompt_streams_text_and_stores_it(self, client, monkeypatch):
         await _insert_entry("a")
-        monkeypatch.setattr(
-            main_module, "get_summarizer",
-            lambda cfg: FakeSummarizer(tokens=["A ", "B"]),
-        )
-        client.get("/summarize/a").text  # drain
-        entry = await db_module.get_archive_entry("a")
-        assert entry["summary"] == "A B"
+        await db_module.save_settings("lmstudio", "", "", "", "custom", "In one line:\n{transcript}\nEnd.")
+        svc = FakeSummarizer(tokens=["Hello", " world"])
+        monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: svc)
+        events = [e for e in _parse_sse(client.get("/summarize/a").text) if e["type"] != "stage"]
+        assert events == [{"type": "token", "text": "Hello"}, {"type": "token", "text": " world"},
+                          {"type": "done", "summary": "Hello world"}]
+        assert svc.prompts_seen[0].startswith("In one line:\n[00:00] SPEAKER_00: Hello there")
+        assert (await db_module.get_archive_entry("a"))["summary"] == "Hello world"
 
     async def test_summarize_provider_error_emits_error_event(self, client, monkeypatch):
         await _insert_entry("a")
+        await db_module.save_summary("a", "the old one")
         err = ProviderUnavailableError("server is sleeping", provider="lmstudio")
         monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: FakeSummarizer(raises=err))
         r = client.get("/summarize/a")
         events = list(_parse_sse(r.text))
         assert events[-1]["type"] == "error"
         assert "server is sleeping" in events[-1]["message"]
+        assert (await db_module.get_archive_entry("a"))["summary"] == "the old one"
 
     async def test_summarize_invalid_provider_config_returns_400(self, client, monkeypatch):
         await _insert_entry("a")
@@ -446,119 +579,23 @@ class TestSummarize:
     async def test_summarize_uses_configured_prompt_style(self, client, monkeypatch):
         await _insert_entry("a")
         await db_module.save_settings("lmstudio", "http://localhost:1234", "", "", "call", "")
-        svc = FakeSummarizer(tokens=["ok"])
+        svc = FakeSummarizer(tokens=[NOTES])
         monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: svc)
         client.get("/summarize/a").text
         assert "phone call" in svc.prompts_seen[0].lower()
 
-    async def test_summarize_uses_custom_prompt_when_style_is_custom(self, client, monkeypatch):
+
+class TestSummaryInDownloads:
+    async def test_text_formats_carry_the_summary_and_srt_does_not(self, client):
         await _insert_entry("a")
-        await db_module.save_settings(
-            "lmstudio", "http://localhost:1234", "", "",
-            "custom", "Custom-style summary:\n{transcript}\nEnd.",
-        )
-        svc = FakeSummarizer(tokens=["x"])
-        monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: svc)
-        client.get("/summarize/a").text
-        assert "Custom-style summary:" in svc.prompts_seen[0]
-        assert "End." in svc.prompts_seen[0]
-
-
-# ── /summarize chunking (map-reduce) ──────────────────────────────────────────
-
-class TestSummarizeChunking:
-    @pytest.fixture
-    def long_transcript_entry(self, monkeypatch):
-        """Force chunking by lowering the threshold."""
-        monkeypatch.setattr(main_module, "MAX_CHARS_PER_CHUNK", 200)
-
-    async def test_short_transcript_uses_single_pass(self, client, monkeypatch, long_transcript_entry):
-        # Insert an entry; SAMPLE_SEGMENTS formatted is short, well under 200 chars
-        await _insert_entry("a")
-        svc = FakeSummarizer(tokens=["one shot"])
-        monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: svc)
-        r = client.get("/summarize/a")
-        events = list(_parse_sse(r.text))
-        # No stage events, just tokens + done
-        assert all(e["type"] in {"token", "done"} for e in events)
-        assert len(svc.prompts_seen) == 1
-
-    async def test_long_transcript_triggers_map_reduce(self, client, monkeypatch, long_transcript_entry):
-        # Build a transcript long enough to require multiple chunks
-        many_segments = [
-            {"speaker": f"SPEAKER_0{i % 2}", "start": i * 5.0, "end": (i + 1) * 5.0, "text": "filler " * 20}
-            for i in range(20)
-        ]
-        await db_module.save_transcription("a", "long.mp3", many_segments)
-
-        # Fake that distinguishes combine prompts (recognizable by "UNIFIED SUMMARY")
-        # from chunk prompts, so we can assert exactly which call streams to the user.
-        class _Fake:
-            def __init__(self): self.prompts_seen = []
-            def provider_name(self): return "fake/test"
-            async def stream_chat(self, prompt):
-                self.prompts_seen.append(prompt)
-                if "UNIFIED SUMMARY" in prompt:
-                    yield "FINAL"
-                else:
-                    yield "partial-content"
-
-        svc = _Fake()
-        monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: svc)
-
-        r = client.get("/summarize/a")
-        events = list(_parse_sse(r.text))
-
-        stages = [e for e in events if e["type"] == "stage"]
-        assert len(stages) >= 2  # at least one section + combine
-        assert any("section" in s["message"].lower() for s in stages)
-        assert any("combin" in s["message"].lower() for s in stages)
-
-        tokens_emitted = [e["text"] for e in events if e["type"] == "token"]
-        # Only the final combine pass is streamed as tokens
-        assert tokens_emitted == ["FINAL"]
-
-        done = [e for e in events if e["type"] == "done"]
-        assert done and done[-1]["summary"] == "FINAL"
-
-    async def test_long_transcript_calls_chat_once_per_chunk_plus_combine(self, client, monkeypatch, long_transcript_entry):
-        many_segments = [
-            {"speaker": "SPEAKER_00", "start": i * 5.0, "end": (i + 1) * 5.0, "text": "filler " * 20}
-            for i in range(20)
-        ]
-        await db_module.save_transcription("a", "long.mp3", many_segments)
-
-        svc = FakeSummarizer(per_call_tokens=[["p"]] * 10)  # plenty
-        monkeypatch.setattr(main_module, "get_summarizer", lambda cfg: svc)
-        client.get("/summarize/a").text
-
-        # Last prompt is the combine prompt
-        assert "UNIFIED SUMMARY" in svc.prompts_seen[-1] or "Section" in svc.prompts_seen[-1]
-        # Multiple total calls (chunks + combine)
-        assert len(svc.prompts_seen) >= 3
-
-
-# ── /_chunk_transcript helper ────────────────────────────────────────────────
-
-class TestChunkTranscript:
-    def test_short_text_returns_one_chunk(self):
-        assert main_module._chunk_transcript("hi\nthere", max_chars=1000) == ["hi\nthere"]
-
-    def test_long_text_split_into_multiple_chunks(self):
-        text = "\n".join(["X" * 30 for _ in range(20)])
-        chunks = main_module._chunk_transcript(text, max_chars=100)
-        assert len(chunks) > 1
-        # No chunk exceeds the limit by more than one line
-        for c in chunks:
-            assert len(c) <= 130
-
-    def test_chunks_split_on_line_boundaries(self):
-        text = "alpha\nbeta\ngamma\ndelta"
-        chunks = main_module._chunk_transcript(text, max_chars=10)
-        # Every chunk is a whole set of lines; no line bisected
-        for c in chunks:
-            for line in c.split("\n"):
-                assert line in {"alpha", "beta", "gamma", "delta"}
+        bare = {fmt: client.get(f"/archive/a/download/{fmt}").text for fmt in ("txt", "md", "srt", "json")}
+        await db_module.save_summary("a", "- The gist.")
+        for route in ("/archive/a/download", "/result/a"):
+            got = {fmt: client.get(f"{route}/{fmt}").text for fmt in bare}
+            assert got["txt"] == "SUMMARY\n\n- The gist.\n\nTRANSCRIPT\n\n" + bare["txt"]
+            assert got["md"] == "## Summary\n\n- The gist.\n\n## Transcript\n\n" + bare["md"]
+            assert json.loads(got["json"]) == {**json.loads(bare["json"]), "summary": "- The gist."}
+            assert got["srt"] == bare["srt"]
 
 
 # ── /summary/{id} ─────────────────────────────────────────────────────────────
@@ -589,6 +626,65 @@ class TestLifespan:
         r = client.get("/archive")
         assert r.status_code == 200
 
+    def test_startup_imports_rescued_transcripts(self, storage):
+        """A transcript whose archive write failed in the previous run shows
+        up in the archive after a restart, audio included."""
+        from fastapi.testclient import TestClient
+
+        (storage / "audio" / "job-1.mp3").write_bytes(b"audio")
+        rescue = db_module.write_rescue_file("job-1", "meeting.mp3", SAMPLE_SEGMENTS, ".mp3")
+
+        with TestClient(main_module.app, base_url=BASE_URL) as c:
+            assert [e["id"] for e in c.get("/archive").json()] == ["job-1"]
+            assert c.get("/archive/job-1").json()["segments"] == SAMPLE_SEGMENTS
+            assert c.get("/archive/job-1/audio").content == b"audio"
+            assert c.get("/result/job-1/txt").status_code == 200
+        assert not rescue.exists()
+
+    def test_startup_keeps_uploads_of_a_run_that_was_killed(self, storage):
+        """A server killed mid-job runs no failure handling. Its upload must
+        still end up where failed uploads are kept, not stay hidden in a
+        scratch folder (or, as before, in the system temp dir)."""
+        from fastapi.testclient import TestClient
+
+        db_module.UPLOAD_DIR.mkdir()
+        (db_module.UPLOAD_DIR / "job-9.webm").write_bytes(b"only copy of a recording")
+        (db_module.UPLOAD_DIR / "job-9.webm.wav").write_bytes(b"scratch")
+
+        with TestClient(main_module.app, base_url=BASE_URL) as c:
+            assert c.get("/archive").json() == []
+            assert (db_module.FAILED_DIR / "interrupted.job-9.webm").read_bytes() == b"only copy of a recording"
+            assert [p.name for p in db_module.UPLOAD_DIR.iterdir()] == [".lock"]
+
+    def test_startup_does_not_sweep_uploads_of_another_running_server(self, storage):
+        import fcntl
+        import os
+        from fastapi.testclient import TestClient
+
+        db_module.UPLOAD_DIR.mkdir()
+        running = db_module.UPLOAD_DIR / "job-9.webm"
+        running.write_bytes(b"being transcribed right now")
+        other = os.open(db_module.UPLOAD_DIR / ".lock", os.O_RDWR | os.O_CREAT)
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with TestClient(main_module.app, base_url=BASE_URL) as c:
+                assert c.get("/archive").status_code == 200
+                assert running.read_bytes() == b"being transcribed right now"
+                assert not db_module.FAILED_DIR.exists()
+        finally:
+            os.close(other)
+
+    def test_startup_survives_a_broken_rescue_file(self, storage):
+        from fastapi.testclient import TestClient
+
+        db_module.RESCUE_DIR.mkdir()
+        broken = db_module.RESCUE_DIR / "broken.json"
+        broken.write_text("{ not json")
+
+        with TestClient(main_module.app, base_url=BASE_URL) as c:
+            assert c.get("/archive").json() == []
+        assert broken.exists()
+
 
 # ── Static file mount ────────────────────────────────────────────────────────
 
@@ -605,7 +701,7 @@ class TestStaticFiles:
         from fastapi.testclient import TestClient
         from app import main as main_module
 
-        with TestClient(main_module.app) as c:
+        with TestClient(main_module.app, base_url=BASE_URL) as c:
             r = c.get("/")
 
         assert r.status_code == 200, "index.html should serve regardless of cwd"
@@ -616,7 +712,7 @@ class TestStaticFiles:
         from fastapi.testclient import TestClient
         from app import main as main_module
 
-        with TestClient(main_module.app) as c:
+        with TestClient(main_module.app, base_url=BASE_URL) as c:
             r = c.get("/app.js")
 
         assert r.status_code == 200

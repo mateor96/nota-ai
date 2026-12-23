@@ -2,11 +2,10 @@
 
 These endpoints orchestrate around the `jobs` dict on the main module. The
 heavy `run_pipeline` is patched out — we only verify the orchestration logic
-(job creation, queue draining, format selection).
+(job creation, progress streaming, format selection).
 """
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 
@@ -14,6 +13,7 @@ import pytest
 
 from app import main as main_module
 from app.export import to_txt
+from app.jobs import Job
 
 
 @pytest.fixture(autouse=True)
@@ -31,9 +31,7 @@ def fake_pipeline(monkeypatch):
 
     async def fake_run_pipeline(job_id, audio_path, jobs, min_speakers, max_speakers, filename="audio"):
         called["args"] = (job_id, audio_path, min_speakers, max_speakers, filename)
-        # Drain the queue so /progress can complete cleanly if called
-        await jobs[job_id]["queue"].put({"stage": "done", "pct": 100})
-        await jobs[job_id]["queue"].put(None)
+        # Deliberately publishes nothing: the job stays "queued".
 
     monkeypatch.setattr(main_module, "run_pipeline", fake_run_pipeline)
     return called
@@ -42,6 +40,13 @@ def fake_pipeline(monkeypatch):
 SAMPLE_SEGMENTS = [
     {"speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "hi", "words": []},
 ]
+
+
+def _done_job(job_id: str = "job1") -> Job:
+    job = Job(job_id, "audio.mp3")
+    job.result = SAMPLE_SEGMENTS
+    job.publish({"stage": "done", "pct": 100, "message": "Done!"})
+    return job
 
 
 # ── POST /transcribe ──────────────────────────────────────────────────────────
@@ -61,7 +66,8 @@ class TestTranscribePost:
         r = client.post("/transcribe", files=files)
         job_id = r.json()["job_id"]
         assert job_id in main_module.jobs
-        assert main_module.jobs[job_id]["status"] == "queued"
+        assert main_module.jobs[job_id].status == "queued"
+        assert main_module.jobs[job_id].filename == "audio.mp3"
 
     def test_forwards_speaker_range_to_pipeline(self, client, fake_pipeline):
         files = {"file": ("a.mp3", io.BytesIO(b"x"), "audio/mpeg")}
@@ -82,23 +88,20 @@ class TestProgress:
         r = client.get("/progress/missing")
         assert r.status_code == 404
 
-    def test_streams_queued_events(self, client):
-        # Seed a job manually with events already on its queue
-        async def setup():
-            q = asyncio.Queue()
-            await q.put({"stage": "processing", "pct": 50})
-            await q.put({"stage": "done", "pct": 100})
-            await q.put(None)  # sentinel
-            main_module.jobs["job1"] = {"status": "processing", "queue": q, "result": None}
-        asyncio.get_event_loop().run_until_complete(setup())
+    def test_finished_job_streams_its_terminal_event_and_closes(self, client):
+        """Connecting after the job is over must not hang: the stream delivers
+        the terminal event straight away and ends."""
+        job = Job("job1", "audio.mp3")
+        job.publish({"stage": "processing", "pct": 50})
+        job.publish({"stage": "done", "pct": 100})
+        main_module.jobs["job1"] = job
 
         r = client.get("/progress/job1")
         events = []
         for line in r.text.splitlines():
             if line.startswith("data: "):
                 events.append(json.loads(line[6:]))
-        assert events[0]["stage"] == "processing"
-        assert events[1]["stage"] == "done"
+        assert events == [{"stage": "done", "pct": 100}]
 
 
 # ── GET /result/{job_id}/{fmt} ────────────────────────────────────────────────
@@ -109,24 +112,35 @@ class TestResult:
         assert r.status_code == 404
 
     def test_unfinished_job_returns_404(self, client):
-        main_module.jobs["job1"] = {"status": "processing", "queue": None, "result": None}
+        job = Job("job1", "audio.mp3")
+        job.publish({"stage": "processing", "pct": 10, "message": "Transcribing..."})
+        main_module.jobs["job1"] = job
         r = client.get("/result/job1/json")
         assert r.status_code == 404
 
     def test_done_job_returns_json(self, client):
-        main_module.jobs["job1"] = {"status": "done", "queue": None, "result": SAMPLE_SEGMENTS}
+        main_module.jobs["job1"] = _done_job()
         r = client.get("/result/job1/json")
         assert r.status_code == 200
         body = r.json()
         assert body["segments"][0]["text"] == "hi"
 
     def test_done_job_returns_txt(self, client):
-        main_module.jobs["job1"] = {"status": "done", "queue": None, "result": SAMPLE_SEGMENTS}
+        main_module.jobs["job1"] = _done_job()
         r = client.get("/result/job1/txt")
         assert r.status_code == 200
         assert r.text == to_txt(SAMPLE_SEGMENTS)
 
+    def test_job_in_memory_is_served_when_the_archive_cannot_be_read(self, client, monkeypatch):
+        """If neither the archive nor a rescue file could take the transcript,
+        memory is the only place it is in."""
+        async def broken(entry_id):
+            raise OSError("disk full")
+        monkeypatch.setattr(main_module, "get_archive_entry", broken)
+        main_module.jobs["job1"] = _done_job()
+        assert client.get("/result/job1/txt").text == to_txt(SAMPLE_SEGMENTS)
+
     def test_done_job_unknown_format_returns_400(self, client):
-        main_module.jobs["job1"] = {"status": "done", "queue": None, "result": SAMPLE_SEGMENTS}
+        main_module.jobs["job1"] = _done_job()
         r = client.get("/result/job1/xml")
         assert r.status_code == 400

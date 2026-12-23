@@ -15,16 +15,21 @@ Handles any audio — meetings, phone calls, voice memos, interviews — without
 ## Features
 
 - **Transcription** via Whisper Large v3 Turbo — runs on the M-series GPU through Apple MLX
-- **Robust on quiet & noisy audio** — Whisper decodes the recording in one continuous pass, and voice-activity detection (pyannote segmentation-3.0) guards it at both ends: the decode starts and stops at the real speech, so minutes of dead air can't seed a hallucinated "Thank you / Yeah" filler loop, and any loop that still forms over silence is detected and re-decoded from the point speech actually resumes. Language is detected once, from the middle of the speech, and pinned across the recording
-- **Speaker diarization** via pyannote community-1 — separates and labels each speaker, with phantom (sub-5%-share) clusters auto-pruned so the speaker count stays right
-- **LLM summarization** — one-click meeting summaries via your choice of model:
+- **Robust on quiet & noisy audio** — a quiet recording is brought up to a common level with one constant gain (the file's loudness is measured once; silence stays as far below speech as it was recorded). Whisper then decodes the recording in one continuous pass, and voice-activity detection (pyannote segmentation-3.0) guards that pass in three ways: the decode starts and stops at the real speech, so minutes of dead air can't seed a hallucinated "Thank you / Yeah" filler loop; a loop that still forms over silence is detected and re-decoded from the point speech actually resumes; and speech that came back without any words — Whisper occasionally skips half a minute of talk — is re-decoded on its own and filled in. Language is detected once, from the middle of the speech, and pinned across the recording
+- **Repeatable** — transcribing the same file again gives the same transcript
+- **Real progress** — the progress bar follows the decode through the recording
+- **Glossary** — a list of your own names and terms (people, companies, products, jargon). The terms are shown to Whisper as context with every 30-second window it decodes, not just the first, which makes it much more likely to write them the way you do. For each term you can note the wrong forms it tends to come out as: when one of those turns up in a transcript, the app says so and shows where and how often — in that transcript and across the archive — and replaces it only when you confirm. Nothing is corrected automatically, and a replacement can be undone. The recogniser's context is small and shared with the running text, so only about the first 20 terms (80 prompt tokens) are sent; the glossary shows which ones
+- **Speaker diarization** via pyannote community-1 — separates and labels each speaker. Where two people talk at once, a word of a running sentence can land on the listener; a sentence-level pass puts such words back with the rest of their sentence, and leaves short turns that are real — an answer, a "mhm", a "ja, okay" — with whoever said them. Nobody is dropped for saying little: a participant who speaks one sentence in half an hour stays a speaker. If the automatic count is off, give the number of speakers when you upload
+- **Readable transcripts** — a long turn is shown as paragraphs, split at sentence ends and pauses; the speaker is named where the speaker changes, not on every paragraph; and a listener's short "mhm" or "ja" stands inside the paragraph it was said in, marked with who said it, instead of cutting that paragraph into three blocks. This is how transcripts are displayed and exported, not what is stored: the archive keeps the speaker turns as they were recognised, so entries made before this are shown the same way without being rewritten
+- **Summaries you can check** — written by a model of your choice, in the language of the recording: key points, decisions, action items and so on, each with a quote from the transcript. The app looks every quote up in the transcript; click its time to hear it. What cannot be found is marked, not shown as a quote
   - *Local:* LM Studio, Ollama
   - *Cloud:* Anthropic, OpenAI, Gemini
-- **Live recording** — record directly from any audio input (mic, BlackHole, etc.)
+- **Live recording** — record directly from any audio input (mic, BlackHole, etc.). The recording is written to the browser's storage second by second, so a reload, a crash or a closed tab does not lose it: the next time the app is opened it is offered under *Unsent recording*
+- **Jobs survive the page** — a transcription keeps running when the page is reloaded or closed; opening the app again shows its progress, or that it is ready. Several files can be in progress at once
 - **Archive** — all past transcriptions saved locally in SQLite, accessible anytime
 - **Speaker renaming** — rename Speaker 00 / Speaker 01 to real names; persists per transcript
-- **Export** — download as TXT, Markdown, or PDF
-- **Click-to-seek** — click any line in the transcript to jump to that moment in the audio
+- **Export** — download as TXT, Markdown, or PDF, laid out like the transcript on screen, with the summary at the top if there is one
+- **Click-to-seek** — click any word, or the time next to a paragraph, to jump to that moment in the audio
 
 Everything runs at `localhost:8765`. No internet required after first setup.
 
@@ -74,6 +79,14 @@ Open [http://127.0.0.1:8765](http://127.0.0.1:8765).
 
 The first transcription will download the Whisper model (~1.5 GB) and the pyannote models (~30 MB; diarization + the segmentation model used for voice-activity detection). After that, everything runs offline.
 
+**Local access only.** The server answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`, and refuses state-changing requests that come from a page on another site. That keeps a website open in your browser from reaching your archive (DNS rebinding, cross-site requests). To open the app from another device on your network on purpose, bind to all interfaces and name the hosts you will use in `NOTA_ALLOWED_HOSTS` (comma-separated names or addresses):
+
+```bash
+NOTA_ALLOWED_HOSTS=my-mac.local,192.168.1.20 uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
+```
+
+There is no login, so anyone who can reach that address can then read and change the archive.
+
 ---
 
 ## Recording calls (optional)
@@ -94,7 +107,14 @@ After that, select **BlackHole 2ch** as the audio source in the app's Record tab
 
 ## Summaries (optional)
 
-Click **✦ Summarize** on any transcript to get a bullet-point summary of the meeting. Configure the LLM provider via the **⚙** icon in the header.
+Click **✦ Summarize** on any transcript. Configure the LLM provider and the kind of summary via the **⚙** icon in the header.
+
+- **Styles** — *Meeting*, *Call*, *Interview* and *Lecture* each have their own sections (for a meeting: key points, decisions, action items, open questions, participants). *Custom* sends your own prompt and shows the model's text as it comes
+- **Language** — a summary is written in the language of the transcript. The section headings exist in English and German; for other languages they are English
+- **Quotes** — the model has to back each item with a quote. The app looks the quote up in the transcript and shows the words that are really there, who said them and when; click the time to play that moment. An item whose quote is not in the transcript stays, without the quote and with a note to check it. A quote proves that something was said, not that the model understood it
+- **Long recordings** — the whole transcript goes to the model in one request. Only if it does not fit the model's context window is it summarized in parts and joined; the app says so, and with a local model a larger context length in LM Studio avoids it
+- **Thinking** is switched off, or set to the lowest level the model allows: it took most of the time and could use up the whole answer
+- **Exports** — TXT, Markdown and PDF start with the summary. So does the JSON download (`/archive/<id>/download/json`, no button in the app); SRT is subtitles only. Summaries made with earlier versions are still shown; **↻ Regenerate** replaces them
 
 **Local providers** — no API key, runs entirely offline:
 
@@ -109,7 +129,9 @@ uv add openai        # GPT
 uv add google-genai  # Gemini
 ```
 
-API keys are stored in the macOS Keychain (service: `nota.ai`). Audio and transcripts never leave your machine unless you point Nota.ai at a cloud LLM — and even then, only the transcript text is sent.
+With a key, the model list in the settings comes from the provider itself; without one, or if the provider cannot be reached, a built-in list is shown.
+
+API keys are stored in the macOS Keychain (service: `nota.ai`). One key is kept, and it is used for whichever cloud provider is selected. Saving other settings never changes it; to delete it, use **Remove stored key** in the settings dialog. Audio and transcripts never leave your machine unless you point Nota.ai at a cloud LLM — and even then, only the transcript text is sent.
 
 ---
 
@@ -117,13 +139,13 @@ API keys are stored in the macOS Keychain (service: `nota.ai`). Audio and transc
 
 | Layer | Choice |
 |---|---|
-| Transcription | `mlx-whisper` + `mlx-community/whisper-large-v3-turbo`, one continuous pass, VAD-bounded |
+| Transcription | `mlx-whisper` + `mlx-community/whisper-large-v3-turbo`, one continuous pass, VAD-bounded; speech left without words is re-decoded |
 | Speech detection (VAD) | `pyannote/segmentation-3.0` |
 | Diarization | `pyannote/speaker-diarization-community-1` |
 | Backend | FastAPI + uvicorn + SSE |
 | Storage | SQLite via `aiosqlite` (`~/.transcribe/archive.db`) |
 | Frontend | Vanilla HTML/JS |
-| Audio pipeline | ffmpeg (loudnorm → 16 kHz mono WAV) → VAD (decode bounds) → Whisper |
+| Audio pipeline | ffmpeg (16 kHz mono WAV; for Whisper a copy with one constant gain + limiter) → VAD on the audio as recorded (decode bounds, coverage check) → Whisper |
 
 ---
 
@@ -131,6 +153,7 @@ API keys are stored in the macOS Keychain (service: `nota.ai`). Audio and transc
 
 ```bash
 uv run pytest                         # run the test suite
+uv run --with playwright pytest tests/e2e   # browser tests for the frontend (need Playwright's Chromium or Google Chrome; skipped otherwise)
 uv run python -m app.eval             # score archived transcripts for quality issues
 uv run python -m app.eval --vad       # ...also measure VAD coverage (reads the audio)
 uv run python -m app.eval --baseline quality.json   # save a baseline, then flag regressions on later runs
@@ -138,7 +161,7 @@ uv run python -m app.eval --baseline quality.json   # save a baseline, then flag
 
 `app.eval` is a reference-free quality check: with no ground-truth transcript it
 can't grade word accuracy, but it flags failure *signatures* — repetition loops,
-filler-only segments, phantom speakers, words transcribed over silence — so a
+filler-only segments, speakers with almost no talk time, words transcribed over silence — so a
 pipeline change that degrades a previously-good recording is caught.
 
 ---
@@ -146,5 +169,10 @@ pipeline change that degrades a previously-good recording is caught.
 ## Notes
 
 - Models are cached in `~/.cache/huggingface/hub`
-- Transcripts are stored in `~/.transcribe/archive.db`
+- Transcripts and the glossary are stored in `~/.transcribe/archive.db`, the original audio in `~/.transcribe/audio/`
 - Neither folder is tracked by git
+- If a transcription fails, the uploaded audio is not deleted: it is moved to `~/.transcribe/failed/` and the error message says where. Nothing in that folder is cleaned up automatically — delete what you no longer need
+- While a transcription runs, its upload lives in `~/.transcribe/uploads/`. If the server is killed or crashes mid-job, the next start moves what it finds there to `~/.transcribe/failed/` as `interrupted.<job id>.<ext>`
+- If a finished transcript cannot be written to the archive, it is saved to `~/.transcribe/rescue/` instead and imported into the archive the next time the app starts
+- A recording made in the Record tab is kept in the browser (IndexedDB, per browser profile and per address — `localhost` and `127.0.0.1` are separate) until the server has accepted the upload; from then on the server's copy is the only one
+- pyannote.audio's usage telemetry is switched off (the app sets `PYANNOTE_METRICS_ENABLED=false` unless you have set the variable yourself)

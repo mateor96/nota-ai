@@ -11,3 +11,8 @@ wheels/
 
 # macOS
 .DS_Store
+
+# Local-only working material (measurement tools and notes on private
+# recordings). Never commit: this repository is public.
+/tools/
+/diff_runs.txt

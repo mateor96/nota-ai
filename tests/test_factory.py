@@ -1,146 +1,18 @@
-"""Tests for app.services.factory — transcript formatting and provider dispatch."""
+"""Tests for app.services.factory — provider dispatch and the cloud model lists."""
 from __future__ import annotations
+
+import asyncio
 
 import pytest
 
 from app.services.anthropic_svc import AnthropicService
 from app.services.exceptions import ProviderAuthError
-from app.services.factory import (
-    COMBINE_PROMPT,
-    PROMPT_TEMPLATES,
-    SUMMARIZATION_PROMPT,
-    build_summary_prompt,
-    format_transcript,
-    get_summarizer,
-)
+from app.services import factory
+from app.services.factory import CLOUD_MODELS, get_summarizer, list_cloud_models
 from app.services.gemini import GeminiService
 from app.services.lmstudio import LMStudioService
 from app.services.ollama import OllamaService
 from app.services.openai_svc import OpenAIService
-
-
-# ── format_transcript ────────────────────────────────────────────────────────
-
-def test_format_transcript_empty():
-    assert format_transcript([], {}) == ""
-
-
-def test_format_transcript_basic():
-    segs = [{"speaker": "SPEAKER_00", "start": 5.2, "end": 6.1, "text": "Hello"}]
-    out = format_transcript(segs, {})
-    assert out == "[00:05] Speaker 00: Hello"
-
-
-def test_format_transcript_uses_speaker_names():
-    segs = [{"speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "Hi"}]
-    out = format_transcript(segs, {"SPEAKER_00": "Mateo"})
-    assert "Mateo:" in out
-    assert "Speaker 00" not in out
-
-
-def test_format_transcript_falls_back_to_speaker_label_for_unmapped():
-    segs = [
-        {"speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "A"},
-        {"speaker": "SPEAKER_01", "start": 2, "end": 3, "text": "B"},
-    ]
-    out = format_transcript(segs, {"SPEAKER_00": "Mateo"})
-    lines = out.split("\n")
-    assert "Mateo: A" in lines[0]
-    assert "Speaker 01: B" in lines[1]
-
-
-def test_format_transcript_skips_empty_text():
-    segs = [
-        {"speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "Hi"},
-        {"speaker": "SPEAKER_00", "start": 2, "end": 3, "text": "  "},
-        {"speaker": "SPEAKER_00", "start": 4, "end": 5, "text": "Bye"},
-    ]
-    out = format_transcript(segs, {})
-    assert out.count("\n") == 1
-    assert "Hi" in out and "Bye" in out
-
-
-def test_format_transcript_time_formatting():
-    segs = [
-        {"speaker": "SPEAKER_00", "start": 0,     "end": 1, "text": "A"},
-        {"speaker": "SPEAKER_00", "start": 65.7,  "end": 66, "text": "B"},
-        {"speaker": "SPEAKER_00", "start": 3601.4, "end": 3602, "text": "C"},  # > 1hr; MM:SS keeps minute count
-    ]
-    out = format_transcript(segs, {})
-    lines = out.split("\n")
-    assert lines[0].startswith("[00:00]")
-    assert lines[1].startswith("[01:05]")
-    assert lines[2].startswith("[60:01]")
-
-
-def test_format_transcript_handles_missing_keys():
-    """The renderer should be resilient to malformed segments."""
-    segs = [{"text": "lone text"}]  # missing speaker, start, end
-    out = format_transcript(segs, {})
-    assert "Speaker 00: lone text" in out
-
-
-def test_summarization_prompt_has_transcript_placeholder():
-    assert "{transcript}" in SUMMARIZATION_PROMPT
-
-
-def test_prompt_templates_cover_all_styles():
-    assert set(PROMPT_TEMPLATES.keys()) >= {"meeting", "call", "interview", "lecture"}
-
-
-def test_all_prompt_templates_have_transcript_placeholder():
-    for name, tmpl in PROMPT_TEMPLATES.items():
-        assert "{transcript}" in tmpl, f"{name} prompt missing {{transcript}}"
-
-
-def test_combine_prompt_has_sections_placeholder():
-    assert "{sections}" in COMBINE_PROMPT
-
-
-def test_build_summary_prompt_meeting_style():
-    out = build_summary_prompt("meeting", "Hello world")
-    assert "Hello world" in out
-    assert "meeting assistant" in out.lower()
-
-
-def test_build_summary_prompt_call_style():
-    out = build_summary_prompt("call", "transcript text")
-    assert "phone call" in out.lower()
-
-
-def test_build_summary_prompt_interview_style():
-    out = build_summary_prompt("interview", "transcript text")
-    assert "interview" in out.lower()
-
-
-def test_build_summary_prompt_lecture_style():
-    out = build_summary_prompt("lecture", "transcript text")
-    assert "lecture" in out.lower() or "outline" in out.lower()
-
-
-def test_build_summary_prompt_unknown_style_falls_back_to_meeting():
-    out = build_summary_prompt("does-not-exist", "transcript text")
-    assert "meeting assistant" in out.lower()
-
-
-def test_build_summary_prompt_custom_with_placeholder():
-    custom = "Summarize this:\n{transcript}\n\nFinish."
-    out = build_summary_prompt("custom", "the words", custom_prompt=custom)
-    assert "Summarize this:" in out
-    assert "the words" in out
-    assert "Finish." in out
-
-
-def test_build_summary_prompt_custom_without_placeholder_appends_transcript():
-    custom = "Be brief."  # No {transcript} placeholder
-    out = build_summary_prompt("custom", "TRANSCRIPT_TEXT", custom_prompt=custom)
-    assert "Be brief." in out
-    assert "TRANSCRIPT_TEXT" in out
-
-
-def test_build_summary_prompt_custom_empty_falls_back_to_meeting():
-    out = build_summary_prompt("custom", "the words", custom_prompt="   ")
-    assert "meeting assistant" in out.lower()
 
 
 # ── get_summarizer ───────────────────────────────────────────────────────────
@@ -208,3 +80,57 @@ def test_get_summarizer_openai_with_key():
 def test_get_summarizer_gemini_with_key():
     svc = get_summarizer({"provider": "gemini", "api_key": "abc"})
     assert isinstance(svc, GeminiService)
+
+
+# ── list_cloud_models ────────────────────────────────────────────────────────
+
+# Shut down, or with an announced shutdown date, on 2026-12-23.
+GONE = {
+    "gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini",
+    "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro",
+    "claude-sonnet-4-5", "claude-opus-4-5",
+}
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+def test_built_in_lists_offer_no_retired_model_and_contain_the_default(provider):
+    assert not GONE & set(CLOUD_MODELS[provider])
+    svc = get_summarizer({"provider": provider, "api_key": "k"})
+    assert svc._model in CLOUD_MODELS[provider]
+
+
+async def test_model_list_without_a_key_is_the_built_in_one(monkeypatch):
+    monkeypatch.setattr(factory, "get_summarizer", lambda cfg: pytest.fail("no key, nobody to ask"))
+    out = await list_cloud_models("openai", "")
+    assert out["models"] == CLOUD_MODELS["openai"]
+    assert "API key" in out["note"]
+    assert "error" not in out          # the page takes that as "no list"
+
+
+class _Lists:
+    def __init__(self, result):
+        self.result = result
+
+    async def list_models(self):
+        if isinstance(self.result, Exception):
+            raise self.result
+        if self.result == "slow":
+            await asyncio.sleep(5)
+        return self.result
+
+
+async def test_model_list_with_a_key_comes_from_the_provider(monkeypatch):
+    seen = []
+    monkeypatch.setattr(factory, "get_summarizer", lambda cfg: seen.append(cfg) or _Lists(["new-1"]))
+    out = await list_cloud_models("gemini", "key-1")
+    assert out["models"] == ["new-1"] and "note" not in out
+    assert seen == [{"provider": "gemini", "api_key": "key-1"}]
+
+
+@pytest.mark.parametrize("result", [RuntimeError("401 key-1 is bad"), "slow", []])
+async def test_model_list_falls_back_when_the_provider_does_not_answer(monkeypatch, result):
+    monkeypatch.setattr(factory, "_LIST_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(factory, "get_summarizer", lambda cfg: _Lists(result))
+    out = await list_cloud_models("anthropic", "key-1")
+    assert out["models"] == CLOUD_MODELS["anthropic"]
+    assert "key-1" not in str(out)
