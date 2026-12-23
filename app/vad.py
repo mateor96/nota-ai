@@ -2,13 +2,15 @@
 
 Two consumers:
 
-1. app/pipeline.py runs this over the normalized WAV and hands the regions to
-   app/transcribe.py. Transcription uses them ONLY to (a) place the start and
-   end of the single continuous decode and (b) tell a silence-seeded
-   hallucination loop apart from audio that genuinely repeats. The interior of
-   the audio is never sliced and every word still comes out of one continuous
-   `condition_on_previous_text=True` pass — the reverted per-window design (see
-   the module docstring in app/transcribe.py) is NOT coming back.
+1. app/pipeline.py runs this over the recording as it was captured (not the
+   levelled copy Whisper decodes) and hands the regions to app/transcribe.py.
+   Transcription uses them to (a) place the start and end of the single
+   continuous decode, (b) tell a silence-seeded hallucination loop apart from
+   audio that genuinely repeats and (c) find speech the transcript has no
+   words for, which is then re-decoded and filled in. The main pass is never
+   sliced: it stays one continuous `condition_on_previous_text=True` decode —
+   the reverted per-window design (see the module docstring in
+   app/transcribe.py) is NOT coming back.
 
 2. app/eval.py compares word timestamps against these regions to flag words
    transcribed over silence and speech that produced no words.

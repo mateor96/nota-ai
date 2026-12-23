@@ -14,9 +14,10 @@
     </div>
     <div class="header-right">
       <div class="tabs">
-        <div class="tab active" onclick="switchTab('transcribe')">New</div>
+        <div class="tab active" onclick="switchTab('transcribe')">New<span class="tab-badge" id="jobs-badge" title="Transcriptions running or waiting to be opened"></span></div>
         <div class="tab" onclick="switchTab('archive')">Archive</div>
       </div>
+      <button class="glossary-btn" id="glossary-btn" onclick="openGlossary()" title="Glossary: names and terms the recogniser should know">Glossary</button>
       <button class="settings-btn" onclick="openSettings()" title="AI Provider Settings">⚙</button>
     </div>
   </header>
@@ -27,6 +28,9 @@
   </div>
 
   <section id="upload-section">
+    <!-- Recordings left in browser storage by a closed tab or a failed upload -->
+    <div id="recovery-box" style="display:none"></div>
+
     <div class="mode-toggle">
       <button class="mode-btn active" id="mode-upload-btn" onclick="switchInputMode('upload')">Upload</button>
       <button class="mode-btn"        id="mode-record-btn" onclick="switchInputMode('record')">Record</button>
@@ -35,10 +39,11 @@
     <!-- Upload mode -->
     <div id="upload-content">
       <div id="drop-zone">
-        <input type="file" id="file-input" accept="audio/*,video/*">
         Drop a file or <em>browse</em>
         <small>MP3 &middot; M4A &middot; WAV &middot; MP4 &mdash; up to 90 min</small>
       </div>
+      <!-- Outside the drop zone, whose content is replaced when a file is chosen -->
+      <input type="file" id="file-input" accept="audio/*,video/*">
       <div class="fields">
         <div class="field">
           <label for="min-speakers">Min speakers</label>
@@ -80,13 +85,9 @@
     </div>
   </section>
 
+  <!-- One row per transcription job, built by app.js -->
   <section id="progress-section">
-    <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
-    <div class="stage-row">
-      <span class="stage-spinner" id="stage-spinner"></span>
-      <span id="stage-label" class="stage-label">Starting…</span>
-      <span id="stage-pct" class="stage-pct"></span>
-    </div>
+    <div id="jobs-list"></div>
   </section>
 
   <section id="result-section">
@@ -112,6 +113,8 @@
     </div>
 
     <div id="speaker-legend"></div>
+    <!-- Known wrong forms from the glossary that occur in this transcript; built by app.js -->
+    <div id="glossary-hits" style="display:none"></div>
     <div class="transcript-bar">
       <span>Transcript</span>
       <div class="dl-links">
@@ -135,7 +138,7 @@
         <tr><td><kbd>Space</kbd> / <kbd>K</kbd></td><td>Play / pause</td></tr>
         <tr><td><kbd>J</kbd> / <kbd>L</kbd></td><td>Rewind / forward 5 s</td></tr>
         <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Rewind / forward 2 s</td></tr>
-        <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>Previous / next segment</td></tr>
+        <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>Previous / next paragraph</td></tr>
         <tr><td><kbd>?</kbd></td><td>Toggle this overlay</td></tr>
         <tr><td><kbd>Esc</kbd></td><td>Close overlays</td></tr>
       </table>
@@ -160,6 +163,36 @@
     </div>
   </div>
 
+
+  <div id="glossary-overlay" style="display:none" onclick="if(event.target===this)closeGlossary()">
+    <div class="settings-panel glossary-panel">
+      <div class="settings-panel-header">
+        <span>Glossary</span>
+        <button class="settings-close" id="glossary-close" onclick="closeGlossary()">✕</button>
+      </div>
+      <p class="glossary-intro">
+        Names and terms the recogniser should know. They are given to it as context
+        for every new transcription. For each term you can note wrong forms it tends
+        to come out as. Those are never replaced on their own: you are shown where
+        they occur and decide.
+      </p>
+      <div class="glossary-entry glossary-cols" id="glossary-cols" style="display:none">
+        <span>Term</span><span>Comes out as (comma-separated)</span>
+      </div>
+      <div id="glossary-list"></div>
+      <form id="glossary-add" class="glossary-entry" autocomplete="off">
+        <input type="text" id="glossary-new-term" placeholder="Term" maxlength="80" aria-label="New term">
+        <input type="text" id="glossary-new-forms" placeholder="Comes out as (comma-separated, optional)" aria-label="Wrong forms of the new term">
+        <button type="submit" class="dl-btn" id="glossary-add-btn">Add</button>
+      </form>
+      <div id="glossary-error" class="model-hint error"></div>
+      <div id="glossary-status" class="model-hint"></div>
+      <div id="glossary-found"></div>
+      <div id="glossary-replacements"></div>
+    </div>
+  </div>
+
+  <div id="notices" aria-live="polite"></div>
 
   <script src="/app.js"></script>
 </body>

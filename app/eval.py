@@ -38,7 +38,11 @@ _COMPRESSION_LIMIT = 2.4   # Whisper's own repetitive-output threshold
 # over-flags German ("vielen dank" is legitimately said); a whole segment that
 # is only filler is the hallucination signature.
 _FILLER_SEGMENT_RATIO = 0.15
-_THIN_SPEAKER_SHARE = 0.05 # speaker with < 5% of talk time == phantom cluster
+# A speaker with < 5% of the talk time. Flagged as "phantom-speaker" because it
+# can be a clustering artifact - but it can as well be a real participant who
+# says little (the pipeline keeps such speakers, see app/diarize.py), so the
+# flag means "look at this", not "this is wrong".
+_THIN_SPEAKER_SHARE = 0.05
 _WORDS_OUTSIDE_VAD = 0.05  # > 5% of word-time over silence == hallucination
 
 

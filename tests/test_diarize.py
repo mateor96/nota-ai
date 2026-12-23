@@ -1,79 +1,88 @@
-"""Tests for app.diarize._drop_phantom_speakers — the phantom-speaker filter
-that fixes auto speaker over-counting without forcing a speaker count."""
+"""Tests for app.diarize - what the pyannote pipeline's output is turned into.
+
+The model is not loaded: `_get_pipeline` is replaced by a fake that returns
+the two annotations a real run returns.
+"""
 from __future__ import annotations
 
-from app.diarize import _drop_phantom_speakers
+from types import SimpleNamespace
+
+import pytest
+
+from app import diarize as diarize_module
+from app.diarize import Diarization, diarize
 
 
-def test_folds_small_share_speaker_into_nearest():
-    # The real failure: one dominant speaker, one real second speaker, and a
-    # tiny phantom cluster (a few seconds). The phantom must be reassigned.
-    turns = [
-        {"start": 0.0,    "end": 900.0,  "speaker": "A"},        # 900s dominant
-        {"start": 900.0,  "end": 905.0,  "speaker": "PHANTOM"},  # 5s (<5%)
-        {"start": 905.0,  "end": 1120.0, "speaker": "B"},        # 215s (~19%)
+class _Annotation:
+    """What the code needs of a pyannote Annotation."""
+
+    def __init__(self, tracks):
+        self._tracks = tracks
+
+    def itertracks(self, yield_label=False):
+        assert yield_label
+        for start, end, speaker in self._tracks:
+            yield SimpleNamespace(start=start, end=end), "track", speaker
+
+
+@pytest.fixture
+def fake_pipeline(monkeypatch):
+    calls = []
+    output = SimpleNamespace(
+        exclusive_speaker_diarization=_Annotation([]),
+        speaker_diarization=_Annotation([]),
+    )
+
+    def pipeline(audio_path, **kwargs):
+        calls.append((audio_path, kwargs))
+        return output
+
+    monkeypatch.setattr(diarize_module, "_get_pipeline", lambda: pipeline)
+    return SimpleNamespace(calls=calls, output=output)
+
+
+def test_returns_the_exclusive_turns_and_the_turns_with_overlap(fake_pipeline):
+    fake_pipeline.output.exclusive_speaker_diarization = _Annotation([
+        (0.0, 4.0, "SPEAKER_00"), (4.0, 4.5, "SPEAKER_01"), (4.5, 9.0, "SPEAKER_00"),
+    ])
+    fake_pipeline.output.speaker_diarization = _Annotation([
+        (0.0, 9.0, "SPEAKER_00"), (4.0, 4.5, "SPEAKER_01"),
+    ])
+    result = diarize("talk.wav")
+    assert isinstance(result, Diarization)
+    assert result.turns == [
+        {"start": 0.0, "end": 4.0, "speaker": "SPEAKER_00"},
+        {"start": 4.0, "end": 4.5, "speaker": "SPEAKER_01"},
+        {"start": 4.5, "end": 9.0, "speaker": "SPEAKER_00"},
     ]
-    out = _drop_phantom_speakers(turns)
-    speakers = {t["speaker"] for t in out}
-    assert speakers == {"A", "B"}
-    assert len(out) == len(turns)            # turns kept, only relabeled
-    assert "PHANTOM" not in speakers
-
-
-def test_noop_when_all_speakers_substantial():
-    turns = [
-        {"start": 0.0,   "end": 100.0, "speaker": "A"},
-        {"start": 100.0, "end": 200.0, "speaker": "B"},
+    assert result.overlap_turns == [
+        {"start": 0.0, "end": 9.0, "speaker": "SPEAKER_00"},
+        {"start": 4.0, "end": 4.5, "speaker": "SPEAKER_01"},
     ]
-    assert _drop_phantom_speakers(turns) == turns
 
 
-def test_noop_for_single_speaker():
-    turns = [
-        {"start": 0.0,  "end": 10.0, "speaker": "A"},
-        {"start": 10.0, "end": 12.0, "speaker": "A"},
+def test_no_speaker_is_dropped_however_little_they_say(fake_pipeline):
+    # A third voice with one short turn and well under 5% of the talk time.
+    # A rule that folded such a "phantom" into its neighbour erased a real
+    # participant who says a single sentence; nobody is relabelled any more.
+    tracks = [
+        (0.0, 600.0, "SPEAKER_00"), (600.0, 603.0, "SPEAKER_02"), (603.0, 900.0, "SPEAKER_01"),
     ]
-    assert _drop_phantom_speakers(turns) == turns
+    fake_pipeline.output.exclusive_speaker_diarization = _Annotation(tracks)
+    fake_pipeline.output.speaker_diarization = _Annotation(tracks)
+    result = diarize("talk.wav")
+    assert [t["speaker"] for t in result.turns] == ["SPEAKER_00", "SPEAKER_02", "SPEAKER_01"]
+    assert [t["speaker"] for t in result.overlap_turns] == ["SPEAKER_00", "SPEAKER_02", "SPEAKER_01"]
 
 
-def test_two_real_speakers_kept_one_phantom_dropped():
-    # Mirrors the observed sweep: 928 + 220 real, 30 + 5 phantom -> 2 speakers.
-    turns = [
-        {"start": 0.0,    "end": 928.0,  "speaker": "S1"},
-        {"start": 928.0,  "end": 1148.0, "speaker": "S3"},
-        {"start": 1148.0, "end": 1178.0, "speaker": "S0"},   # 30s, ~2.5%
-        {"start": 1178.0, "end": 1183.0, "speaker": "S2"},   # 5s
+def test_speaker_hints_reach_the_model_only_when_given(fake_pipeline):
+    diarize("a.wav")
+    diarize("b.wav", min_speakers=2)
+    diarize("c.wav", max_speakers=4)
+    diarize("d.wav", min_speakers=3, max_speakers=3)
+    assert fake_pipeline.calls == [
+        ("a.wav", {}),
+        ("b.wav", {"min_speakers": 2}),
+        ("c.wav", {"max_speakers": 4}),
+        ("d.wav", {"min_speakers": 3, "max_speakers": 3}),
     ]
-    out = _drop_phantom_speakers(turns)
-    assert {t["speaker"] for t in out} == {"S1", "S3"}
-
-
-def test_quiet_but_real_speaker_with_many_turns_is_kept():
-    # Regression: a quiet interviewer speaks only ~48s of a 20-min call (<5% of
-    # talk time) but across many short, dispersed turns. Pruning by share alone
-    # erased them wholesale onto the dominant speaker — "wrong person" for every
-    # question. The turn-count gate must keep them.
-    turns = []
-    t = 0.0
-    for _ in range(20):
-        turns.append({"start": t, "end": t + 56.0, "speaker": "A"})   # dominant, long turns
-        t += 56.0
-        turns.append({"start": t, "end": t + 2.4, "speaker": "B"})    # brief interjection
-        t += 2.4
-    # B: 20 turns * 2.4s = 48s over a ~1168s call (~4.1%, below the 5% floor),
-    # but 20 turns >> _MAX_PHANTOM_TURNS, so B is a real speaker and survives.
-    out = _drop_phantom_speakers(turns)
-    assert {t["speaker"] for t in out} == {"A", "B"}
-    assert out == turns          # nothing relabeled
-
-
-def test_sparse_low_share_cluster_still_pruned():
-    # The turn-count gate must not neuter real phantom removal: a 1-2 turn blip
-    # that is also below the time floor is still an artifact and gets folded.
-    turns = [
-        {"start": 0.0,   "end": 600.0, "speaker": "A"},
-        {"start": 600.0, "end": 603.0, "speaker": "NOISE"},   # 3s, 1 turn
-        {"start": 603.0, "end": 900.0, "speaker": "B"},
-    ]
-    out = _drop_phantom_speakers(turns)
-    assert {t["speaker"] for t in out} == {"A", "B"}

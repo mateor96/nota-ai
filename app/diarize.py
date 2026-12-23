@@ -1,22 +1,41 @@
-from collections import defaultdict
+from typing import NamedTuple
 
 import torch
 from pyannote.audio import Pipeline
 
 _pipeline: Pipeline | None = None
 
-# A "speaker" is treated as a clustering artifact (amplified noise, a stray
-# backchannel, or a real speaker that VBx split off a second cluster) only when
-# they are small BY TIME *and* sparse BY TURN COUNT. The turn-count gate is the
-# safeguard: a real but quiet participant — an interviewer, a mostly-listening
-# party — speaks little total time yet does so across many short, dispersed
-# turns, whereas a genuine artifact is one or two isolated blips. Folding by
-# talk-time share alone erased those quiet-but-real speakers wholesale onto the
-# dominant one, so we now require BOTH signals before pruning.
-# Artifacts are folded into the nearest real speaker — we never force a count.
-_MIN_SPEAKER_ABS_S = 5.0       # always keep anyone past this on short clips
-_MIN_SPEAKER_FRACTION = 0.05   # ...and on longer ones, <5% of talk time is suspect
-_MAX_PHANTOM_TURNS = 2         # ...but only prune if the cluster is also this sparse
+# No speaker is ever dropped or folded into another here.
+#
+# There used to be a rule that did: a "speaker" with under 5% of the talk time
+# was treated as a clustering artifact and relabelled as the nearest real
+# speaker. Replayed on stored diarizations it erases a real participant: a
+# third person who says one full sentence in a 34-minute recording (13 words)
+# and whom an independent diarizer hears as a voice of their own. A later
+# safeguard (prune only clusters of one or two turns) kept such speakers, and
+# with it the rule stopped doing anything: on 32 stored diarizations of 19
+# recordings it changed nothing.
+#
+# Deciding by the words a cluster ends up with instead of its talk time was
+# evaluated and does not work either. The only clusters in that data that
+# really are artifacts (one person split in two, seen only when the diarizer
+# was fed loudness-normalised audio, which it no longer is) get 10 and 17
+# words; the real third person gets 13. Nothing about size tells them apart.
+# So an extra speaker with a handful of words is shown as that; the speaker
+# count can still be pinned when a file is uploaded.
+
+
+class Diarization(NamedTuple):
+    """Who speaks when, in the two forms the diarizer gives it.
+
+    `turns` gives every instant to at most one speaker; words are assigned
+    from these. `overlap_turns` keeps overlapping speech: where two people
+    talk at once, both have a turn. app/merge.py uses the second to tell a
+    word that was said under someone else's "mhm" from a word that really
+    was the other person's.
+    """
+    turns: list[dict]
+    overlap_turns: list[dict]
 
 
 def _get_pipeline() -> Pipeline:
@@ -28,42 +47,14 @@ def _get_pipeline() -> Pipeline:
     return _pipeline
 
 
-def _drop_phantom_speakers(turns: list[dict]) -> list[dict]:
-    """Reassign turns of sub-threshold speakers to the nearest surviving speaker."""
-    totals: dict[str, float] = defaultdict(float)
-    counts: dict[str, int] = defaultdict(int)
-    for t in turns:
-        totals[t["speaker"]] += t["end"] - t["start"]
-        counts[t["speaker"]] += 1
-
-    grand_total = sum(totals.values())
-    floor = max(_MIN_SPEAKER_ABS_S, _MIN_SPEAKER_FRACTION * grand_total)
-    # Survive by clearing the time floor OR by having enough turns to be a real
-    # (if quiet) speaker rather than a one-off clustering artifact.
-    survivors = {
-        spk for spk, total in totals.items()
-        if total >= floor or counts[spk] > _MAX_PHANTOM_TURNS
-    }
-    # Don't strip everything (degenerate / very short recordings) or no-ops.
-    if not survivors or len(survivors) == len(totals):
-        return turns
-
-    survivor_turns = [t for t in turns if t["speaker"] in survivors]
-    out: list[dict] = []
-    for t in turns:
-        if t["speaker"] in survivors:
-            out.append(t)
-            continue
-        mid = (t["start"] + t["end"]) / 2
-        nearest = min(
-            survivor_turns,
-            key=lambda s: min(abs(mid - s["start"]), abs(mid - s["end"])),
-        )
-        out.append({**t, "speaker": nearest["speaker"]})
-    return out
+def _turns(annotation) -> list[dict]:
+    return [
+        {"start": turn.start, "end": turn.end, "speaker": speaker}
+        for turn, _, speaker in annotation.itertracks(yield_label=True)
+    ]
 
 
-def diarize(audio_path: str, min_speakers: int | None = None, max_speakers: int | None = None) -> list[dict]:
+def diarize(audio_path: str, min_speakers: int | None = None, max_speakers: int | None = None) -> Diarization:
     pipeline = _get_pipeline()
     kwargs = {}
     if min_speakers is not None:
@@ -72,13 +63,7 @@ def diarize(audio_path: str, min_speakers: int | None = None, max_speakers: int 
         kwargs["max_speakers"] = max_speakers
 
     output = pipeline(audio_path, **kwargs)
-    annotation = output.exclusive_speaker_diarization
-
-    turns = [
-        {"start": turn.start, "end": turn.end, "speaker": speaker}
-        for turn, _, speaker in annotation.itertracks(yield_label=True)
-    ]
-    # Only auto-prune phantoms when the caller didn't pin the count explicitly.
-    if min_speakers is None and max_speakers is None:
-        turns = _drop_phantom_speakers(turns)
-    return turns
+    return Diarization(
+        turns=_turns(output.exclusive_speaker_diarization),
+        overlap_turns=_turns(output.speaker_diarization),
+    )

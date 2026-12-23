@@ -1,15 +1,13 @@
-import asyncio
 import json
 import logging
 import mimetypes
 import os
-import tempfile
 import time
 
 import httpx
 
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -19,14 +17,23 @@ from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
 from .db import (
-    AUDIO_DIR, delete_archive_entry, get_archive_entry, get_settings, init_db,
-    list_archive, save_settings, save_summary, search_archive, update_filename,
-    update_speaker_names,
+    AUDIO_DIR, GlossaryConflict, ReplacementChanged, add_glossary_entry, apply_replacement,
+    claim_upload_dir, delete_archive_entry, delete_glossary_entry, get_archive_entry,
+    get_settings, glossary_occurrences, import_rescued, init_db, list_archive,
+    list_glossary, list_replacements, new_upload_path, release_upload_dir,
+    save_settings, save_summary, search_archive, sweep_interrupted_uploads,
+    undo_replacement, update_filename, update_glossary_entry, update_speaker_names,
 )
 from .export import to_json, to_markdown, to_srt, to_txt
+from .layout import blocks
+from .glossary import GlossaryError, clean_entry
+from .jobs import Job
 from .pipeline import run_pipeline
-from .services.exceptions import ProviderAuthError, ProviderError, ProviderModelError, ProviderUnavailableError
-from .services.factory import CLOUD_MODELS, COMBINE_PROMPT, build_summary_prompt, format_transcript, get_summarizer
+from .transcribe import glossary_fit
+from .security import LocalOnlyMiddleware
+from .services.exceptions import ProviderAuthError, ProviderError, ProviderUnavailableError
+from .services.factory import CLOUD_MODELS, get_summarizer, list_cloud_models
+from .summarize import summarize
 
 logger = logging.getLogger(__name__)
 
@@ -37,15 +44,37 @@ async def lifespan(app):
     # handler so pipeline/provider errors reach the terminal.
     logging.basicConfig(level=logging.INFO)
     await init_db()
-    yield
+    # Transcripts whose archive write failed in an earlier run were parked in
+    # rescue files; bring them into the archive now.
+    try:
+        await import_rescued()
+    except Exception:
+        logger.exception("Importing rescued transcripts failed; the rescue files were left in place")
+    # Uploads whose job died with an earlier run of the server (crash, kill,
+    # power loss) are still in the upload folder; keep them with the failed
+    # uploads. Skipped when another running instance owns that folder.
+    try:
+        if claim_upload_dir():
+            sweep_interrupted_uploads()
+        else:
+            logger.warning("Another running server is using the upload folder; not sweeping it")
+    except Exception:
+        logger.exception("Checking for interrupted uploads failed; they were left in place")
+    try:
+        yield
+    finally:
+        release_upload_dir()
 
 
 app = FastAPI(title="Transcription App", lifespan=lifespan)
+# Refuse requests from other sites (DNS rebinding, cross-site POSTs).
+app.add_middleware(LocalOnlyMiddleware)
 
-# In-memory job store: job_id → {status, queue, result, finished_at}.
-# Finished jobs are kept briefly so the client can fetch /result, then
-# evicted — the transcript is already persisted in the archive.
-jobs: dict = {}
+# In-memory job store: job_id → Job (see app/jobs.py).
+# Finished jobs are kept for a while so a reloaded page can still list them
+# and fetch /result, then evicted — the transcript is already persisted in
+# the archive, and /result falls back to it.
+jobs: dict[str, Job] = {}
 JOB_TTL_S = 3600
 
 # Server-side cap; the UI advertises a 90-minute maximum, which fits well
@@ -56,8 +85,7 @@ MAX_UPLOAD_BYTES = 2 * 1024**3
 def _purge_stale_jobs() -> None:
     now = time.monotonic()
     for job_id, job in list(jobs.items()):
-        finished_at = job.get("finished_at")
-        if finished_at is not None and now - finished_at > JOB_TTL_S:
+        if job.finished_at is not None and now - job.finished_at > JOB_TTL_S:
             del jobs[job_id]
 
 
@@ -72,7 +100,10 @@ async def start_transcribe(
     job_id = str(uuid.uuid4())
 
     suffix = Path(file.filename).suffix or ".audio"
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    # Next to the archive, not in the system temp dir: see db.UPLOAD_DIR.
+    # Owner-only, as a temp file would be - it keeps that mode in the archive.
+    upload_path = new_upload_path(job_id, suffix)
+    tmp = os.fdopen(os.open(upload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
     received = 0
     try:
         # Stream to disk in chunks — a 90-minute recording shouldn't be
@@ -81,16 +112,30 @@ async def start_transcribe(
             received += len(chunk)
             if received > MAX_UPLOAD_BYTES:
                 tmp.close()
-                os.unlink(tmp.name)
+                os.unlink(upload_path)
                 return JSONResponse({"error": "file too large"}, status_code=413)
             tmp.write(chunk)
+        # The browser drops its own copy of a recording as soon as this
+        # request succeeds, so the bytes should be on disk by then.
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    except BaseException:
+        # A partial copy is of no use to anyone, and the client is told the
+        # upload failed. Left behind, the next start would file it as a
+        # recording that was interrupted.
+        tmp.close()
+        try:
+            os.unlink(upload_path)
+        except OSError:
+            pass
+        raise
     finally:
         if not tmp.closed:
             tmp.close()
 
-    jobs[job_id] = {"status": "queued", "queue": asyncio.Queue(), "result": None, "finished_at": None}
+    jobs[job_id] = Job(job_id, file.filename or "audio")
     background_tasks.add_task(
-        run_pipeline, job_id, tmp.name, jobs, min_speakers, max_speakers, file.filename
+        run_pipeline, job_id, str(upload_path), jobs, min_speakers, max_speakers, file.filename
     )
 
     return {"job_id": job_id}
@@ -103,24 +148,51 @@ async def progress(job_id: str):
         return JSONResponse({"error": "job not found"}, status_code=404)
 
     async def stream():
-        q = job["queue"]
-        while True:
-            event = await q.get()
-            if event is None:
-                break
-            yield {"data": json.dumps(event)}
+        # Each listener gets the job's current state first and then every
+        # later event up to the terminal one, so any number of tabs can
+        # watch, and one that connects after the job finished is told so at
+        # once. aclosing() unregisters the listener as soon as the client
+        # goes away instead of whenever the generator is collected.
+        async with aclosing(job.subscribe()) as events:
+            async for event in events:
+                yield {"data": json.dumps(event)}
 
     return EventSourceResponse(stream())
+
+
+@app.get("/jobs")
+async def list_jobs():
+    """Unfinished jobs plus those that finished within JOB_TTL_S, oldest first.
+
+    This is how a freshly loaded page finds the jobs it can no longer
+    remember: follow the unfinished ones via /progress/{id}; a "done" job is
+    the archive entry with the same id.
+    """
+    _purge_stale_jobs()
+    return {"jobs": [job.snapshot() for job in jobs.values()]}
 
 
 @app.get("/result/{job_id}/{fmt}")
 async def get_result(job_id: str, fmt: str):
     job = jobs.get(job_id)
-    if not job or job["status"] != "done":
-        return JSONResponse({"error": "result not ready"}, status_code=404)
-
-    segments = job["result"]
-    return _format_response(segments, fmt)
+    # A finished job is archived under its job id. That is also where its
+    # summary is, and all there is once the job was evicted after JOB_TTL_S or
+    # the server was restarted.
+    try:
+        entry = await get_archive_entry(job_id)
+    except Exception:
+        # A transcript that is still in memory may be there because the
+        # archive could not take it. It must not depend on the archive now.
+        if not job or job.result is None:
+            raise
+        logger.warning("Archive not readable, serving job %s from memory", job_id, exc_info=True)
+        entry = None
+    summary = entry["summary"] if entry else None
+    if job and job.result is not None:
+        return _format_response(job.result, fmt, summary)
+    if entry:
+        return _format_response(entry["segments"], fmt, summary)
+    return JSONResponse({"error": "result not ready"}, status_code=404)
 
 
 # ── Archive ──────────────────────────────────────────────────────────────────
@@ -140,6 +212,11 @@ async def archive_get(entry_id: str):
     entry = await get_archive_entry(entry_id)
     if not entry:
         return JSONResponse({"error": "not found"}, status_code=404)
+    # How the page shows the turns: blocks, paragraphs, interjections in place.
+    # Derived on every request and never stored (see app/layout.py), so an
+    # entry archived before the layout existed is shown the same way as a
+    # new one.
+    entry["layout"] = blocks(entry["segments"])
     return entry
 
 
@@ -177,7 +254,7 @@ async def archive_download(entry_id: str, fmt: str):
     entry = await get_archive_entry(entry_id)
     if not entry:
         return JSONResponse({"error": "not found"}, status_code=404)
-    return _format_response(entry["segments"], fmt)
+    return _format_response(entry["segments"], fmt, entry["summary"])
 
 
 @app.patch("/archive/{entry_id}/rename")
@@ -204,17 +281,147 @@ async def archive_delete(entry_id: str):
     return {"ok": True}
 
 
+# ── Glossary ──────────────────────────────────────────────────────────────────
+# Terms the recogniser should expect, each with the wrong forms it is known to
+# come out as. The terms bias new transcriptions (app/transcribe.py). A wrong
+# form in an archived transcript is only ever replaced through POST
+# /glossary/{id}/replace, which wants the number of matches the user was shown.
+
+@app.get("/glossary")
+async def glossary_get():
+    entries = await list_glossary()
+    # Which terms fit the decoder's prompt budget; the rest are stored but not
+    # sent, and the manager says so.
+    fit = glossary_fit([e["term"] for e in entries])
+    for position, entry in enumerate(entries):
+        entry["in_prompt"] = position < fit["sent"]
+    return {"entries": entries, "prompt": fit}
+
+
+def _glossary_conflict(term: str) -> JSONResponse:
+    return JSONResponse({"error": f"“{term}” is already in the glossary."}, status_code=409)
+
+
+@app.post("/glossary")
+async def glossary_add(body: dict):
+    try:
+        term, wrong_forms = clean_entry(body)
+        entry = await add_glossary_entry(term, wrong_forms)
+    except GlossaryError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except GlossaryConflict:
+        return _glossary_conflict(term)
+    return JSONResponse(entry, status_code=201)
+
+
+@app.put("/glossary/{glossary_id}")
+async def glossary_update(glossary_id: int, body: dict):
+    try:
+        term, wrong_forms = clean_entry(body)
+        entry = await update_glossary_entry(glossary_id, term, wrong_forms)
+    except GlossaryError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except GlossaryConflict:
+        return _glossary_conflict(term)
+    if entry is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return entry
+
+
+@app.delete("/glossary/{glossary_id}")
+async def glossary_delete(glossary_id: int):
+    if not await delete_glossary_entry(glossary_id):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return {"ok": True}
+
+
+@app.get("/glossary/occurrences")
+async def glossary_find(entry_id: Optional[str] = Query(default=None)):
+    """Known wrong forms found in one transcript (entry_id) or in the archive."""
+    pairs = await glossary_occurrences(entry_id)
+    if pairs is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return {"pairs": pairs}
+
+
+@app.get("/glossary/replacements")
+async def glossary_replacements():
+    return {"replacements": await list_replacements()}
+
+
+async def _refresh_job_results(entry_ids: list[str]) -> None:
+    # A job that finished within the last hour still holds its transcript in
+    # memory, and /result serves that copy first. Keep it the archive's.
+    for entry_id in entry_ids:
+        job = jobs.get(entry_id)
+        if job is None or job.result is None or job.status != "done":
+            continue
+        entry = await get_archive_entry(entry_id)
+        if entry:
+            job.result = entry["segments"]
+
+
+@app.post("/glossary/{glossary_id}/replace")
+async def glossary_replace(glossary_id: int, body: dict):
+    """Replace one known wrong form by its term, in one transcript or in all.
+
+    Body: {"form": str, "expect": int, "entry_id": str | null, "term": str}.
+    `expect` is the number of matches the user was shown and confirmed. It
+    is required, and if the archive holds a different number by now nothing
+    is replaced (409 with the current count) - so nothing is ever changed
+    that was not seen first. `term` is the term the user was shown, and what
+    the page sends along for the same reason: the entry can have been edited
+    in another tab since, and then what would be written into the transcripts
+    is not what was confirmed (409 as well). Optional, for callers that have
+    just read the entry themselves.
+    """
+    entry = next((e for e in await list_glossary() if e["id"] == glossary_id), None)
+    if entry is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    form = body.get("form")
+    if form not in entry["wrong_forms"]:
+        return JSONResponse({"error": "That is not a wrong form of this term."}, status_code=400)
+    if body.get("term") is not None and body["term"] != entry["term"]:
+        return JSONResponse(
+            {"error": "The glossary entry has changed.", "term": entry["term"]}, status_code=409)
+    expect = body.get("expect")
+    if isinstance(expect, bool) or not isinstance(expect, int) or expect < 1:
+        return JSONResponse({"error": "'expect' must be the number of matches to replace."},
+                            status_code=400)
+    entry_id = body.get("entry_id")
+    if entry_id is not None and not isinstance(entry_id, str):
+        return JSONResponse({"error": "'entry_id' must be text or null."}, status_code=400)
+    try:
+        result = await apply_replacement(form, entry["term"], entry_id=entry_id, expect=expect)
+    except ReplacementChanged as e:
+        return JSONResponse(
+            {"error": "The number of matches has changed.", "count": e.count}, status_code=409)
+    if result is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    await _refresh_job_results([e["id"] for e in result["entries"]])
+    return {**result, "wrong_form": form, "term": entry["term"]}
+
+
+@app.post("/glossary/replacements/{replacement_id}/undo")
+async def glossary_undo(replacement_id: int):
+    result = await undo_replacement(replacement_id)
+    if result is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    await _refresh_job_results([e["id"] for e in result["entries"]])
+    return result
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _format_response(segments: list, fmt: str):
+def _format_response(segments: list, fmt: str, summary: str | dict | None = None):
     if fmt == "json":
-        return JSONResponse(to_json(segments))
+        return JSONResponse(to_json(segments, summary))
     if fmt == "txt":
-        return PlainTextResponse(to_txt(segments))
+        return PlainTextResponse(to_txt(segments, summary))
     if fmt == "srt":
         return PlainTextResponse(to_srt(segments))
     if fmt == "md":
-        return PlainTextResponse(to_markdown(segments))
+        return PlainTextResponse(to_markdown(segments, summary))
     return JSONResponse({"error": f"unknown format: {fmt}"}, status_code=400)
 
 
@@ -235,17 +442,26 @@ async def api_get_settings():
 
 @app.post("/settings")
 async def api_save_settings(body: dict):
-    allowed = {"provider", "base_url", "model", "api_key", "prompt_style", "custom_prompt"}
+    allowed = {"provider", "base_url", "model", "prompt_style", "custom_prompt"}
     b = {k: str(v) for k, v in body.items() if k in allowed}
+    # The stored API key only changes on purpose: a non-empty "api_key"
+    # replaces it, "clear_api_key": true removes it, and anything else -
+    # field missing, empty, null - leaves it alone. The settings form sends
+    # an empty key whenever a local provider is selected or the key field
+    # was not touched, which used to delete the key from the Keychain.
+    api_key = body.get("api_key")
+    # Stripped: a key of nothing but spaces is "empty", not a new key.
+    api_key = api_key.strip() if isinstance(api_key, str) else ""
     # Preserve fields the client omitted so partial updates don't wipe other settings.
     saved = await get_settings()
     await save_settings(
         provider=b.get("provider",      saved["provider"]),
         base_url=b.get("base_url",      saved["base_url"]),
         model=b.get("model",            saved["model"]),
-        api_key=b.get("api_key",        saved["api_key"]),
+        api_key=api_key,
         prompt_style=b.get("prompt_style", saved.get("prompt_style", "meeting")),
         custom_prompt=b.get("custom_prompt", saved.get("custom_prompt", "")),
+        clear_api_key=body.get("clear_api_key") is True,
     )
     return {"ok": True}
 
@@ -284,7 +500,15 @@ async def list_models(body: dict):
     base_url = (body.get("base_url") or "").rstrip("/")
 
     if provider in CLOUD_MODELS:
-        return {"models": CLOUD_MODELS[provider]}
+        api_key = body.get("api_key")
+        api_key = api_key.strip() if isinstance(api_key, str) else ""
+        if not api_key:
+            # There is one stored key, and it belongs to the provider it was
+            # saved with. Merely looking at another provider's tile must not
+            # send it there.
+            saved = await get_settings()
+            api_key = saved["api_key"] if saved["provider"] == provider else ""
+        return await list_cloud_models(provider, api_key or "")
 
     if provider == "lmstudio":
         url = base_url or "http://localhost:1234"
@@ -315,33 +539,6 @@ async def list_models(body: dict):
 
 # ── Summarize ─────────────────────────────────────────────────────────────────
 
-# Roughly: most local models comfortably handle ~30k characters per pass; cloud
-# models handle much more, but chunking keeps quality consistent and avoids
-# silent context-window failures on the small local side.
-MAX_CHARS_PER_CHUNK = 30_000
-
-
-def _chunk_transcript(text: str, max_chars: int) -> list[str]:
-    """Split on line boundaries so we never bisect a single speaker turn."""
-    if len(text) <= max_chars:
-        return [text]
-    chunks: list[str] = []
-    current: list[str] = []
-    current_len = 0
-    for line in text.split("\n"):
-        added = len(line) + 1
-        if current and current_len + added > max_chars:
-            chunks.append("\n".join(current))
-            current = [line]
-            current_len = added
-        else:
-            current.append(line)
-            current_len += added
-    if current:
-        chunks.append("\n".join(current))
-    return chunks
-
-
 @app.get("/summarize/{entry_id}")
 async def summarize_entry(entry_id: str):
     entry = await get_archive_entry(entry_id)
@@ -357,53 +554,17 @@ async def summarize_entry(entry_id: str):
     except (ProviderAuthError, ProviderUnavailableError, ValueError) as e:
         return JSONResponse({"error": str(e)}, status_code=400)
 
-    text          = format_transcript(entry["segments"], entry.get("speaker_names") or {})
-    style         = cfg.get("prompt_style") or "meeting"
-    custom_prompt = cfg.get("custom_prompt") or ""
-    chunks        = _chunk_transcript(text, MAX_CHARS_PER_CHUNK)
-
     async def stream():
-        full: list[str] = []
         try:
-            if len(chunks) == 1:
-                # Single-pass — stream the model output straight to the client.
-                prompt = build_summary_prompt(style, chunks[0], custom_prompt)
-                async for token in svc.stream_chat(prompt):
-                    full.append(token)
-                    yield {"data": json.dumps({"type": "token", "text": token})}
-            else:
-                # Map-reduce: summarize each chunk, then ask the model to merge
-                # the section summaries into one cohesive answer. Section work
-                # is reported as stage events so the user sees progress; only
-                # the final combine pass streams as tokens.
-                yield {"data": json.dumps({
-                    "type": "stage",
-                    "message": f"Long transcript — summarizing in {len(chunks)} sections…",
-                })}
-                partials: list[str] = []
-                for i, chunk in enumerate(chunks, 1):
-                    yield {"data": json.dumps({
-                        "type": "stage",
-                        "message": f"Section {i} of {len(chunks)}…",
-                    })}
-                    chunk_prompt = build_summary_prompt(style, chunk, custom_prompt)
-                    partial: list[str] = []
-                    async for token in svc.stream_chat(chunk_prompt):
-                        partial.append(token)
-                    partials.append("".join(partial))
-
-                yield {"data": json.dumps({"type": "stage", "message": "Combining sections…"})}
-                sections_block = "\n\n".join(
-                    f"Section {i+1}:\n{p}" for i, p in enumerate(partials)
-                )
-                combine_prompt = COMBINE_PROMPT.format(sections=sections_block)
-                async for token in svc.stream_chat(combine_prompt):
-                    full.append(token)
-                    yield {"data": json.dumps({"type": "token", "text": token})}
-
-            summary = "".join(full)
-            await save_summary(entry_id, summary)
-            yield {"data": json.dumps({"type": "done", "summary": summary})}
+            async with aclosing(summarize(
+                svc, entry, cfg.get("prompt_style") or "meeting", cfg.get("custom_prompt") or "",
+            )) as events:
+                async for event in events:
+                    if event["type"] == "done":
+                        # Saved before the page is told, so what it shows is
+                        # what the archive has.
+                        await save_summary(entry_id, event["summary"])
+                    yield {"data": json.dumps(event)}
         except ProviderError as e:
             logger.warning("Summarization failed for %s via %s: %s", entry_id, e.provider, e)
             yield {"data": json.dumps({"type": "error", "message": str(e)})}
@@ -416,6 +577,7 @@ async def summarize_entry(entry_id: str):
 
 @app.get("/summary/{entry_id}")
 async def get_entry_summary(entry_id: str):
+    """{"summary": null | text | the structure described in app/summary.py}"""
     entry = await get_archive_entry(entry_id)
     if not entry:
         return JSONResponse({"error": "not found"}, status_code=404)
@@ -425,4 +587,20 @@ async def get_entry_summary(entry_id: str):
 # Static files last so they don't shadow the API routes.
 # Resolve relative to this file so uvicorn works no matter where it's launched from.
 _STATIC_DIR = Path(__file__).parent / "static"
-app.mount("/", StaticFiles(directory=_STATIC_DIR, html=True), name="static")
+
+
+class _PageFiles(StaticFiles):
+    """The page's files, revalidated on every load.
+
+    Without the header browsers decide for themselves how long to reuse a
+    file, and after an update could run an old app.js with the new index.html
+    and API. An unchanged file still costs only a 304.
+    """
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/", _PageFiles(directory=_STATIC_DIR, html=True), name="static")

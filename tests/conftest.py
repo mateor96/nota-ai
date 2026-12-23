@@ -1,12 +1,19 @@
 """Shared fixtures for the test suite.
 
-The application stores its DB and audio files under fixed paths derived from
-the user's home directory. Tests must redirect both to a temp directory so
-they never touch the real archive. Because both `app.db` and `app.main` hold
-module-level references to these constants, monkeypatching must update both.
+The application stores its DB, audio files, uploads in progress, failed
+uploads and rescue files under fixed paths derived from the user's home directory. Tests must redirect
+all of them to a temp directory so they never touch the real archive. Because
+both `app.db` and `app.main` hold module-level references to AUDIO_DIR,
+monkeypatching must update both.
+
+The redirect is autouse and is followed by a check that no app module still
+holds a path into the real ~/.transcribe. Without that check, adding a new
+storage path to the app and running the suite before teaching this file about
+it writes test files into the owner's real data folder.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import keyring
@@ -16,6 +23,12 @@ import pytest
 from app import db as db_module
 from app import main as main_module
 from app import pipeline as pipeline_module
+
+# The app refuses requests whose Host header is not a loopback name (see
+# app/security.py). TestClient's default host is "testserver", so every client
+# is built against the URL the app is really served at instead of teaching
+# production code about a test-only host.
+BASE_URL = "http://localhost:8765"
 
 
 class _MemoryKeyring(keyring.backend.KeyringBackend):
@@ -49,12 +62,30 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
     yield
 
 
-@pytest.fixture
-def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Redirect DB_PATH and AUDIO_DIR to a tmp directory.
+def real_storage_paths() -> list[str]:
+    """Module-level paths in the app that point into the real ~/.transcribe."""
+    real_root = Path.home() / ".transcribe"
+    found = []
+    for mod_name, module in list(sys.modules.items()):
+        if mod_name != "app" and not mod_name.startswith("app."):
+            continue
+        for name, value in list(vars(module).items()):
+            if isinstance(value, Path) and (value == real_root or real_root in value.parents):
+                found.append(f"{mod_name}.{name}")
+    return sorted(found)
 
-    Every module that imports AUDIO_DIR at module-load time holds its own
-    reference that must be patched separately.
+
+@pytest.fixture(autouse=True)
+def _isolated_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect DB_PATH, AUDIO_DIR, UPLOAD_DIR, FAILED_DIR and RESCUE_DIR to a
+    tmp directory.
+
+    Autouse: a test must not be able to reach the real archive by forgetting
+    to ask for a fixture. Every module that imports AUDIO_DIR at module-load
+    time holds its own reference that must be patched separately. UPLOAD_DIR,
+    FAILED_DIR and RESCUE_DIR are only ever read through app.db at call time,
+    so one patch each is enough. Those three are deliberately not created:
+    the app has to make them when first needed.
     """
     audio_dir = tmp_path / "audio"
     audio_dir.mkdir()
@@ -62,7 +93,23 @@ def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(db_module,       "AUDIO_DIR", audio_dir)
     monkeypatch.setattr(main_module,     "AUDIO_DIR", audio_dir)
     monkeypatch.setattr(pipeline_module, "AUDIO_DIR", audio_dir)
+    monkeypatch.setattr(db_module,       "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(db_module,       "FAILED_DIR", tmp_path / "failed")
+    monkeypatch.setattr(db_module,       "RESCUE_DIR", tmp_path / "rescue")
+    leaks = real_storage_paths()
+    if leaks:
+        pytest.fail(
+            f"{', '.join(leaks)} still point into the real ~/.transcribe - "
+            "redirect them in tests/conftest.py before running any test",
+            pytrace=False,
+        )
     return tmp_path
+
+
+@pytest.fixture
+def storage(_isolated_storage: Path) -> Path:
+    """The tmp directory all storage paths were redirected to."""
+    return _isolated_storage
 
 
 @pytest.fixture
@@ -77,7 +124,7 @@ def client(storage: Path):
     """FastAPI TestClient with isolated storage; the app's lifespan runs init_db."""
     from fastapi.testclient import TestClient
 
-    with TestClient(main_module.app) as c:
+    with TestClient(main_module.app, base_url=BASE_URL) as c:
         yield c
 
 
