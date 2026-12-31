@@ -15,6 +15,7 @@ import pytest
 import tqdm as real_tqdm
 
 from app import transcribe as transcribe_module
+from app.language import Stretch
 from app.transcribe import (
     _COVER_MAX_REDECODES,
     _MAX_REPAIRS,
@@ -48,6 +49,13 @@ def _seg(text, start, end, **kw):
 def _loop(text, n, start, step):
     """n consecutive segments of `text`, `step` seconds each, from `start`."""
     return [_seg(text, start + i * step, start + (i + 1) * step) for i in range(n)]
+
+
+@pytest.fixture(autouse=True)
+def one_language(monkeypatch):
+    """app/language.py finds nothing, and the language comes from the probe.
+    Tests about changing languages say what is spoken with `languages`."""
+    monkeypatch.setattr(transcribe_module.spoken_language, "spoken", lambda *args: [])
 
 
 # ── _keep_segment (pre-existing) ─────────────────────────────────────────────
@@ -1765,24 +1773,6 @@ def test_the_loop_repair_still_sees_a_loop_made_of_recitals(stub_model, stub_aud
 # and fail when an upgrade changes what the wrapper depends on, instead of
 # the glossary silently no longer reaching the decoder.
 
-@pytest.fixture
-def tiny_whisper(monkeypatch):
-    """A real mlx_whisper.Whisper with random weights, installed as the model
-    the library's transcribe() would load. What it "transcribes" is noise;
-    how the library feeds it is the real thing."""
-    from mlx_whisper.whisper import ModelDimensions, Whisper
-
-    mx.random.seed(0)
-    model = Whisper(ModelDimensions(
-        n_mels=80, n_audio_ctx=1500, n_audio_state=8, n_audio_head=1, n_audio_layer=1,
-        n_vocab=51865, n_text_ctx=448, n_text_state=8, n_text_head=1, n_text_layer=1,
-    ), dtype=mx.float32)
-    holder = transcribe_module._mw_module.ModelHolder
-    monkeypatch.setattr(holder, "model", model)
-    monkeypatch.setattr(holder, "model_path", "tiny-untrained")
-    return model
-
-
 def _library_prompts(monkeypatch, glossary):
     """Run mlx_whisper.transcribe over 70 s (three windows) and return the
     prompt each window's decode received from the wrapper."""
@@ -1853,3 +1843,265 @@ def test_library_decoder_keeps_the_whole_prompt_the_wrapper_builds(tiny_whisper)
 
     longer = DecodingTask(tiny_whisper, DecodingOptions(prompt=[1999] + prompt, language="en", fp16=False))
     assert list(longer.initial_tokens)[1:1 + _PROMPT_ROOM] == prompt     # the last 223, as assumed
+
+
+# ── F. More than one language ────────────────────────────────────────────────
+
+_DE1, _EN, _DE2 = Stretch(0.0, 100.0, "de"), Stretch(100.0, 160.0, "en"), Stretch(160.0, 300.0, "de")
+
+
+def _said(text, start, end):
+    """A segment with two words per second, an unhurried way to talk."""
+    words = [{"word": f" {text}{i}", "start": start + i / 2, "end": start + i / 2 + 0.4}
+             for i in range(max(1, int(2 * (end - start))))]
+    return _seg("".join(w["word"] for w in words), start, end, words=words)
+
+
+@pytest.fixture
+def languages(monkeypatch, stub_audio):
+    """Say what is spoken when; decodes answer with words in the
+    language they were asked for. Returns the decodes made."""
+    decodes: list[tuple] = []
+
+    def say(*stretches, seconds=300.0, answers=None):
+        stub_audio(seconds)
+        monkeypatch.setattr(transcribe_module.spoken_language, "spoken", lambda *args: list(stretches))
+
+        def stub(audio, language=None, clip_timestamps=None, **kwargs):
+            start, end = clip_timestamps or (0.0, seconds)
+            decodes.append((language, start, end))
+            segments = (answers or {}).get(language)
+            return {"language": language,
+                    "segments": [_said(language, start, end)] if segments is None else segments(start, end)}
+
+        monkeypatch.setattr(transcribe_module.mlx_whisper, "transcribe", stub)
+        return decodes
+    return say
+
+
+_ALL = [(0.0, 300.0)]
+
+
+def test_every_stretch_is_decoded_in_its_language(languages):
+    decodes = languages(_DE1, _EN, _DE2)
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+
+    # The foreign one first: whether it is one decides how the rest is decoded.
+    assert decodes == [("en", 100.0, 160.0), ("de", 0.0, 100.0), ("de", 160.0, 300.0)]
+    assert [seg["text"].split()[0] for seg in out["segments"]] == ["de0", "en0", "de0"]
+    assert [seg["start"] for seg in out["segments"]] == [0.0, 100.0, 160.0]
+    assert out["language"] == "de"
+
+
+def test_one_language_is_the_same_single_pass_as_ever(languages):
+    decodes = languages(Stretch(0.0, 300.0, "de"))
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    assert decodes == [("de", 0.0, 300.0)]
+    assert out["language"] == "de"
+
+
+@pytest.mark.parametrize("nothing", [
+    lambda start, end: [],
+    lambda start, end: [_seg("Thank you.", start, end, words=[
+        {"word": " Thank", "start": start, "end": start + 1}, {"word": " you.", "start": start + 1, "end": start + 2}])],
+    lambda start, end: [_seg(" Ch" * 200, start, end, compression_ratio=40.0)],
+])
+def test_a_stretch_that_does_not_decode_is_no_stretch(languages, nothing):
+    """Murmur after the end of an interview was "English" at over 90 %. Such a
+    stretch must leave the recording's one continuous pass as it was."""
+    decodes = languages(_DE1, _EN, _DE2, answers={"en": nothing})
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+
+    assert decodes[0] == ("en", 100.0, 160.0)
+    assert decodes[-1] == ("de", 0.0, 300.0)
+    assert {lang for lang, *_ in decodes[1:]} <= {"en", "de"}
+    assert [seg["text"].split()[0] for seg in out["segments"]] == ["de0"]
+
+
+def test_a_recording_given_back_whole_is_not_touched(languages):
+    """One language after all: the same segments as if nothing had been found,
+    also where a stretch between two languages would be tidied up."""
+    def german(start, end):
+        words = [{"word": f" {w}", "start": end - 0.1, "end": end + 0.8} for w in ("und", "das", "war", "es.")]
+        return [_seg("vorher", start, end - 2, seek=0, words=_said("de", start, end - 2)["words"]),
+                _seg("und das war es.", end - 0.1, end + 0.8, seek=int((end - 2) * 100), words=words)]
+
+    regions = [(0.0, 298.0)]
+    answers = {"de": german, "en": lambda start, end: []}
+    languages(Stretch(0.0, 300.0, "de"), answers=answers)
+    plain = transcribe_module.transcribe("x.wav", speech_regions=regions)
+    languages(_DE1, _EN, _DE2, answers=answers)
+    assert transcribe_module.transcribe("x.wav", speech_regions=regions) == plain
+    assert plain["segments"][-1]["end"] > 300.0
+
+
+def test_a_discarded_attempt_does_not_change_the_random_draws(languages):
+    """Seen on a real recording: the attempt in English was thrown away, but
+    had used up random numbers, and the German text came out different."""
+    drawn = []
+
+    def answer(language, segments):
+        def decode(start, end):
+            logits = mx.zeros((1, 1000))
+            drawn.append((language, int(transcribe_module._seeded_sampler(logits, 1.0).item())))
+            return segments(start, end)
+        return decode
+
+    answers = {"de": answer("de", lambda start, end: [_said("de", start, end)]),
+               "en": answer("en", lambda start, end: [])}
+    languages(Stretch(0.0, 300.0, "de"), answers=answers)
+    transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    languages(_DE1, _EN, _DE2, answers=answers)
+    transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    german = [n for language, n in drawn if language == "de"]
+    assert len(german) == 2 and german[0] == german[1]
+
+
+def test_only_the_failing_stretch_is_given_back(languages):
+    fr = Stretch(200.0, 230.0, "fr")
+    decodes = languages(_DE1, _EN, Stretch(160.0, 200.0, "de"), fr, Stretch(230.0, 300.0, "de"),
+                        answers={"fr": lambda start, end: []})
+    transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    assert [d for d in decodes if d[0] != "fr"] == [("en", 100.0, 160.0), ("de", 0.0, 100.0), ("de", 160.0, 300.0)]
+
+
+def test_the_guards_work_in_the_language_of_the_stretch(languages):
+    """Ten seconds of the English part come back without words: the re-decode
+    is asked for in English and stays inside the hole."""
+    def with_a_hole(start, end):
+        if (start, end) == (100.0, 160.0):
+            return [_said("en", 100.0, 120.0), _said("en", 132.0, 160.0)]
+        return [_said("again", start, end)]
+
+    decodes = languages(_DE1, _EN, _DE2, answers={"en": with_a_hole})
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+
+    assert [lang for lang, *_ in decodes] == ["en", "en", "de", "de"]
+    _, start, end = decodes[1]
+    assert 119.0 < start < end <= 132.0
+    assert any(seg["text"].strip().startswith("again") for seg in out["segments"])
+
+
+def test_words_stay_inside_their_stretch(languages):
+    late = lambda start, end: [_said("en", start, end - 1), _seg("tail", end - 1, end + 2, words=[
+        {"word": " tail", "start": end - 0.2, "end": end + 0.6}, {"word": " end", "start": end + 0.6, "end": end + 2}])]
+    languages(_DE1, _EN, _DE2, answers={"en": late})
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+
+    words = [w for seg in out["segments"] for w in seg["words"]]
+    assert all(a["end"] <= b["start"] + 1e-6 for a, b in zip(words, words[1:]))
+    assert all(w["start"] <= w["end"] for w in words)
+
+
+@pytest.mark.parametrize("speech_until, seconds, kept", [
+    (98.3, 2.0, False),     # a third of a second of speech for four words: made up
+    (98.0, 2.0, False),     # none at all
+    (99.5, 2.0, True),      # said quickly, but said
+    (92.5, 8.0, True),      # a real last window, not a remainder
+])
+def test_the_made_up_end_of_a_stretch_is_dropped(languages, speech_until, seconds, kept):
+    """Behind the last word of a clip the decoder repeats itself."""
+    def german(start, end):
+        if end != 100.0:
+            return [_said("de", start, end)]
+        last = 100.0 - seconds
+        words = [{"word": f" {w}", "start": last, "end": last + 0.1} for w in ("und", "das", "war", "es.")]
+        return [_seg("vorher", start, last, seek=0, words=_said("de", start, last)["words"]),
+                _seg("und das war es.", last, last + 0.1, seek=int(last * 100), words=words)]
+
+    languages(_DE1, _EN, _DE2, answers={"de": german})
+    out = transcribe_module.transcribe("x.wav", speech_regions=[(0.0, speech_until), (100.0, 300.0)])
+    assert ("und das war es." in [seg["text"] for seg in out["segments"]]) == kept
+
+
+@pytest.mark.parametrize("last, kept", [
+    (" Gut, dann zu den Fragen.", False),    # the sentence before, once more
+    (" Gut, dann zu den Antworten.", True),
+    (" Fragen.", True),                      # one word twice is how people talk
+])
+def test_a_last_window_repeating_the_sentence_before_is_dropped(languages, last, kept):
+    """With enough speech in it for the words, so only the repetition tells."""
+    def german(start, end):
+        if end != 100.0:
+            return [_said("de", start, end)]
+        def window(text, at, seek):
+            return _seg(text, at, at + 2, seek=seek, words=[
+                {"word": f" {w}", "start": at, "end": at + 0.3} for w in text.split()])
+        return [_seg(" vorher", start, 90.0, seek=0, words=_said("de", start, 90.0)["words"]),
+                window(" Gut, dann zu den Fragen.", 94.0, 7000), window(last, 97.0, 9700)]
+
+    languages(_DE1, _EN, _DE2, answers={"de": german})
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    assert sum(seg.get("seek") == 9700 for seg in out["segments"]) == kept
+
+
+def test_several_made_up_windows_in_a_row_are_dropped(languages):
+    def german(start, end):
+        if end != 100.0:
+            return [_said("de", start, end)]
+        def made_up(text, at):
+            return _seg(text, at, at + 0.1, seek=round(at * 100), words=[
+                {"word": f" {w}", "start": at, "end": at + 0.1} for w in text.split()])
+        return [_seg("vorher", start, 99.5, seek=7000, words=_said("de", start, 99.5)["words"]),
+                made_up("heim gut ip im the so", 99.5), made_up("Vielen Dank.", 99.9)]
+
+    languages(_DE1, _EN, _DE2, answers={"de": german})
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    assert [seg["text"].split()[0] for seg in out["segments"]] == ["vorher", "en0", "de0"]
+
+
+def test_dead_air_next_to_a_change_is_not_decoded(languages):
+    """A lunch break between the German and the English half."""
+    decodes = languages(Stretch(0.0, 180.0, "de"), Stretch(180.0, 300.0, "en"))
+    transcribe_module.transcribe("x.wav", speech_regions=[(0.0, 100.0), (195.0, 300.0)])
+    assert sorted(decodes) == [("de", 0.0, 101.0), ("en", 180.0, 300.0)]
+
+
+def test_a_given_language_is_not_questioned(languages, monkeypatch):
+    decodes = languages(_DE1, _EN, _DE2)
+    transcribe_module.transcribe("x.wav", language="fr", speech_regions=_ALL)
+    assert decodes == [("fr", 0.0, 300.0)]
+
+
+def test_without_speech_regions_the_probe_decides(languages):
+    decodes = languages(_DE1, _EN, _DE2, answers={None: lambda start, end: []})
+    transcribe_module.transcribe("x.wav")
+    assert [lang for lang, *_ in decodes] == [None, None]    # probe, then the pass
+
+
+def test_trouble_finding_the_languages_does_not_fail_the_job(languages, monkeypatch):
+    decodes = languages()
+
+    def broken(*args):
+        raise AttributeError("the library has changed")
+
+    monkeypatch.setattr(transcribe_module.spoken_language, "spoken", broken)
+    out = transcribe_module.transcribe("x.wav", speech_regions=_ALL)
+    assert len(decodes) == 2 and len(out["segments"]) == 1   # probe, then the pass
+
+
+def test_listening_for_languages_happens_without_the_glossary(languages, monkeypatch):
+    languages(_DE1, _EN, _DE2)
+    during = []
+    monkeypatch.setattr(transcribe_module.spoken_language, "spoken", lambda *args: during.append(
+        getattr(transcribe_module._glossary, "terms", None)) or [_DE1, _EN, _DE2])
+    transcribe_module.transcribe("x.wav", speech_regions=_ALL, glossary=_TERMS)
+    assert during == [None]
+
+
+@pytest.mark.parametrize("answers", [None, {"en": lambda start, end: []}])
+def test_progress_with_several_languages(languages, monkeypatch, answers):
+    languages(_DE1, _EN, _DE2, answers=answers)
+    seen: list[float] = []
+
+    def spoken(audio, model, regions, start, end, progress):
+        progress(0.5)
+        assert seen[-1] == pytest.approx(0.04)
+        progress(1.0)
+        return [_DE1, _EN, _DE2]
+
+    monkeypatch.setattr(transcribe_module.spoken_language, "spoken", spoken)
+    transcribe_module.transcribe("x.wav", speech_regions=_ALL, progress=seen.append)
+    assert seen == sorted(seen) and seen[-1] == 1.0
+    assert len(seen) > 5
+    assert all(f < 1.0 for f in seen[:-1])

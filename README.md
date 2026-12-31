@@ -15,7 +15,8 @@ Handles any audio — meetings, phone calls, voice memos, interviews — without
 ## Features
 
 - **Transcription** via Whisper Large v3 Turbo — runs on the M-series GPU through Apple MLX
-- **Robust on quiet & noisy audio** — a quiet recording is brought up to a common level with one constant gain (the file's loudness is measured once; silence stays as far below speech as it was recorded). Whisper then decodes the recording in one continuous pass, and voice-activity detection (pyannote segmentation-3.0) guards that pass in three ways: the decode starts and stops at the real speech, so minutes of dead air can't seed a hallucinated "Thank you / Yeah" filler loop; a loop that still forms over silence is detected and re-decoded from the point speech actually resumes; and speech that came back without any words — Whisper occasionally skips half a minute of talk — is re-decoded on its own and filled in. Language is detected once, from the middle of the speech, and pinned across the recording
+- **Robust on quiet & noisy audio** — a quiet recording is brought up to a common level with one constant gain (the file's loudness is measured once; silence stays as far below speech as it was recorded). Whisper then decodes the recording in one continuous pass, and voice-activity detection (pyannote segmentation-3.0) guards that pass in three ways: the decode starts and stops at the real speech, so minutes of dead air can't seed a hallucinated "Thank you / Yeah" filler loop; a loop that still forms over silence is detected and re-decoded from the point speech actually resumes; and speech that came back without any words — Whisper occasionally skips half a minute of talk — is re-decoded on its own and filled in
+- **More than one language in a recording** — Whisper decodes in one language at a time, and what is said in another comes back translated, looped or not at all. So the app first listens for where the language changes, and transcribes each part in its own: an English half-hour in a German meeting, or a few English questions in between. It takes a passage of roughly 7 seconds of speech to count; shorter ones, and single foreign words, are left to the surrounding language. A sentence made up mostly of foreign terms can be mistaken for the other language. A passage that turns out not to be speech in that language goes back to the main one. A recording in one language stays one continuous pass. Recordings under a minute are taken to be in one language
 - **Repeatable** — transcribing the same file again gives the same transcript
 - **Real progress** — the progress bar follows the decode through the recording
 - **Glossary** — a list of your own names and terms (people, companies, products, jargon). The terms are shown to Whisper as context with every 30-second window it decodes, not just the first, which makes it much more likely to write them the way you do. For each term you can note the wrong forms it tends to come out as: when one of those turns up in a transcript, the app says so and shows where and how often — in that transcript and across the archive — and replaces it only when you confirm. Nothing is corrected automatically, and a replacement can be undone. The recogniser's context is small and shared with the running text, so only about the first 20 terms (80 prompt tokens) are sent; the glossary shows which ones
@@ -149,14 +150,14 @@ API keys are stored in the macOS Keychain (service: `nota.ai`). One key is kept,
 
 | Layer | Choice |
 |---|---|
-| Transcription | `mlx-whisper` + `mlx-community/whisper-large-v3-turbo`, one continuous pass, VAD-bounded; speech left without words is re-decoded |
+| Transcription | `mlx-whisper` + `mlx-community/whisper-large-v3-turbo`, one continuous pass per language spoken, VAD-bounded; speech left without words is re-decoded |
 | Speech detection (VAD) | `pyannote/segmentation-3.0` |
 | Diarization | `pyannote/speaker-diarization-community-1` |
 | Backend | FastAPI + uvicorn + SSE |
 | Storage | SQLite via `aiosqlite` (`~/.transcribe/archive.db`) |
 | Frontend | Vanilla HTML/JS |
 | Call recorder | Swift, AppKit/SwiftUI, Core Audio process tap |
-| Audio pipeline | ffmpeg (16 kHz mono WAV; for Whisper a copy with one constant gain + limiter) → VAD on the audio as recorded (decode bounds, coverage check) → Whisper |
+| Audio pipeline | ffmpeg (16 kHz mono WAV; for Whisper a copy with one constant gain + limiter) → VAD on the audio as recorded (decode bounds, coverage check) → changes of language → Whisper |
 
 ---
 
