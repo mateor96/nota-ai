@@ -34,8 +34,9 @@ def stub_pipeline(monkeypatch):
     """Replace run_pipeline with a stub that completes the job immediately."""
     calls = []
 
-    async def fake_pipeline(job_id, audio_path, jobs, min_speakers, max_speakers, filename="audio"):
+    async def fake_pipeline(job_id, audio_path, jobs, min_speakers, max_speakers, filename="audio", is_call=False):
         calls.append({
+            "is_call": is_call,
             "job_id": job_id,
             "audio_path": audio_path,
             "min_speakers": min_speakers,
@@ -332,3 +333,23 @@ class TestJobEviction:
         _upload(client)
         assert "running" in main_module.jobs
         assert "fresh" in main_module.jobs
+
+
+# ── Uploads from the macOS call recorder ─────────────────────────────────────
+
+class TestCallUpload:
+    FILE = {"file": ("Zoom call 2026-12-31 15-04.m4a", b"audio", "application/octet-stream")}
+
+    def test_source_call_reaches_the_pipeline(self, client, stub_pipeline):
+        r = client.post("/transcribe?source=call", files=self.FILE)
+        assert r.status_code == 200
+        assert stub_pipeline[0]["is_call"] is True
+        assert stub_pipeline[0]["filename"] == "Zoom call 2026-12-31 15-04.m4a"
+
+    def test_other_uploads_are_not_calls(self, client, stub_pipeline):
+        client.post("/transcribe", files=self.FILE)
+        assert stub_pipeline[0]["is_call"] is False
+
+    def test_unknown_source_is_refused(self, client, stub_pipeline):
+        assert client.post("/transcribe?source=fax", files=self.FILE).status_code == 422
+        assert stub_pipeline == []

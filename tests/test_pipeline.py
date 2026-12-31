@@ -932,3 +932,49 @@ def test_real_ffmpeg_not_audio_still_fails(tmp_path):
     src.write_text("this is not audio")
     with pytest.raises(Exception):
         pipeline_module._prepare_audio(str(src), str(src) + ".wav", str(src) + ".diar.wav")
+
+
+# ── Calls recorded by the macOS app ──────────────────────────────────────────
+
+async def _run_call(monkeypatch, src: str, owner, **options) -> dict:
+    """Run a job as a call; returns its archive entry."""
+    def extract(audio, wav):
+        assert audio == src and Path(src).exists()        # before the upload is moved away
+        Path(wav).write_bytes(b"computer side")
+    monkeypatch.setattr(pipeline_module.call_audio, "extract_computer_side", extract)
+    monkeypatch.setattr(pipeline_module.call_audio, "find_owner", owner)
+    jobs = {"job1": Job("job1")}
+    await run_pipeline("job1", src, jobs, None, None, filename="Zoom call.m4a", **options)
+    assert jobs["job1"].status == "done"
+    return await db_module.get_archive_entry("job1")
+
+
+async def test_call_names_the_owner(initialized_db, stub_pipeline, make_audio, monkeypatch):
+    src = make_audio("call.m4a")
+    monkeypatch.setattr(pipeline_module, "transcribe",
+                        lambda wav, speech_regions=None, progress=None: {"segments": [], "language": "de"})
+    entry = await _run_call(monkeypatch, src, lambda segments, wav: "SPEAKER_00", is_call=True)
+    assert entry["speaker_names"] == {"SPEAKER_00": "Ich"}
+    assert not Path(src + ".computer.wav").exists()
+
+
+async def test_call_without_a_clear_owner_has_no_names(initialized_db, stub_pipeline, make_audio, monkeypatch):
+    entry = await _run_call(monkeypatch, make_audio("call.m4a"), lambda segments, wav: None, is_call=True)
+    assert entry["speaker_names"] == {}
+
+
+async def test_call_survives_a_failing_owner_search(initialized_db, stub_pipeline, make_audio, monkeypatch):
+    """The name is an extra: without it the transcript is still a transcript."""
+    def broken(segments, wav):
+        raise RuntimeError("boom")
+    src = make_audio("call.m4a")
+    entry = await _run_call(monkeypatch, src, broken, is_call=True)
+    assert entry["speaker_names"] == {} and entry["segments"]
+    assert not Path(src + ".computer.wav").exists()
+
+
+async def test_other_recordings_are_not_searched_for_an_owner(initialized_db, stub_pipeline, make_audio, monkeypatch):
+    def must_not_run(segments, wav):
+        raise AssertionError("not a call")
+    entry = await _run_call(monkeypatch, make_audio("a.m4a"), must_not_run)
+    assert entry["speaker_names"] == {}

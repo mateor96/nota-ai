@@ -13,7 +13,7 @@ from .transcribe import transcribe
 from .diarize import diarize
 from .vad import detect_speech
 from .merge import merge
-from . import db
+from . import call_audio, db
 from .db import AUDIO_DIR, save_transcription
 
 logger = logging.getLogger(__name__)
@@ -138,6 +138,17 @@ async def _glossary_terms() -> list[str]:
         return []
 
 
+def _name_owner(segments: list, audio_path: str, computer_wav: str, language: str | None) -> dict[str, str]:
+    """{speaker: name} for the owner of this Mac in a call, or {}. Never fails a job."""
+    try:
+        call_audio.extract_computer_side(audio_path, computer_wav)
+        speaker = call_audio.find_owner(segments, computer_wav)
+        return {speaker: call_audio.owner_name(language)} if speaker else {}
+    except Exception:
+        logger.warning("Could not look for the owner's voice in %s", audio_path, exc_info=True)
+        return {}
+
+
 async def run_pipeline(
     job_id: str,
     audio_path: str,
@@ -145,7 +156,10 @@ async def run_pipeline(
     min_speakers: int | None,
     max_speakers: int | None,
     filename: str = "audio",
+    is_call: bool = False,
 ) -> None:
+    """Transcribe one upload. `is_call`: it was made by the macOS recorder and
+    holds the two sides of a call (see app/call_audio.py)."""
     job = jobs[job_id]
     loop = asyncio.get_running_loop()
 
@@ -159,6 +173,7 @@ async def run_pipeline(
     # it cleans up after a run that was killed; keep it if more are added.
     wav_path = audio_path + ".wav"            # levelled — for Whisper
     diar_wav_path = audio_path + ".diar.wav"  # as recorded — for VAD and diarization
+    computer_wav = audio_path + ".computer.wav"   # the other end of a call
 
     # What exists so far, so the failure path below can account for the
     # transcript and the original audio whichever step broke.
@@ -244,6 +259,14 @@ async def run_pipeline(
         # even if nothing below manages to store it.
         job.result = segments
 
+        # Passed on only when there is a name, like the glossary above.
+        archive_options = {}
+        if is_call:
+            names = await loop.run_in_executor(
+                _executor, _name_owner, segments, audio_path, computer_wav, language)
+            if names:
+                archive_options["speaker_names"] = names
+
         # Persist the original audio alongside the transcript so click-to-seek
         # works on archived entries. The move comes BEFORE the archive write so
         # the row only ever names audio that is really there: if the move
@@ -256,7 +279,7 @@ async def run_pipeline(
         except (OSError, ValueError):   # ValueError: a NUL in the client's filename
             logger.warning("Could not move the audio of job %s into the archive", job_id, exc_info=True)
 
-        await save_transcription(job_id, filename, segments, audio_ext, language=language)
+        await save_transcription(job_id, filename, segments, audio_ext, language=language, **archive_options)
 
     except BaseException as exc:
         # BaseException, not Exception: a cancelled task (server shutting down
@@ -296,7 +319,7 @@ async def run_pipeline(
 
     finally:
         # WAVs are always temporary.
-        for tmp_wav in (wav_path, diar_wav_path):
+        for tmp_wav in (wav_path, diar_wav_path, computer_wav):
             try:
                 os.unlink(tmp_wav)
             except OSError:
