@@ -6,11 +6,13 @@ Two consumers:
    levelled copy Whisper decodes) and hands the regions to app/transcribe.py.
    Transcription uses them to (a) place the start and end of the single
    continuous decode, (b) tell a silence-seeded hallucination loop apart from
-   audio that genuinely repeats and (c) find speech the transcript has no
-   words for, which is then re-decoded and filled in. The main pass is never
-   sliced: it stays one continuous `condition_on_previous_text=True` decode —
-   the reverted per-window design (see the module docstring in
-   app/transcribe.py) is NOT coming back.
+   audio that genuinely repeats, (c) find speech the transcript has no
+   words for, which is then re-decoded and filled in, and (d) know how much
+   speech there is to judge the language by (app/language.py). The main pass
+   is not sliced except where the language changes: each language is one
+   continuous `condition_on_previous_text=True` decode — the reverted
+   per-window design (see the module docstring in app/transcribe.py) is NOT
+   coming back.
 
 2. app/eval.py compares word timestamps against these regions to flag words
    transcribed over silence and speech that produced no words.

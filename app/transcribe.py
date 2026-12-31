@@ -55,6 +55,12 @@ decode window - the first pass and the re-decodes of guards 2 and 3 alike (see
 _decode_with_glossary). Segments that come back as nothing but a recital of
 that glossary are dropped (see _without_glossary_echo). Without a glossary no
 decode is touched and nothing is dropped.
+
+A decode is in one language, a conversation need not be. With speech regions
+to go by, app/language.py finds where the language changes and every stretch is
+decoded in its own: one continuous pass with its own guards, exactly as
+described above, only shorter (see _transcribe_stretches). A recording in one
+language is one stretch, and nothing about its decode is different.
 """
 from __future__ import annotations
 
@@ -73,6 +79,9 @@ import mlx_whisper.transcribe  # noqa: F401 - makes sure the submodule is in sys
 import mlx_whisper.whisper as _mw_whisper
 from mlx_whisper.audio import SAMPLE_RATE, load_audio
 from mlx_whisper.tokenizer import get_tokenizer
+
+from . import language as spoken_language
+from .language import Stretch
 
 logger = logging.getLogger(__name__)
 
@@ -364,7 +373,9 @@ def _without_glossary_echo(segments: list[dict]) -> list[dict]:
     return kept
 
 
-# Language is detected from a window in the MIDDLE of the recording, not the
+# With speech regions, app/language.py listens to the whole recording. This is
+# for when there are none - a recording under a minute has no VAD - or when that
+# fails: one probe, from a window in the MIDDLE of the recording, not the
 # first 30s that mlx-whisper would use by default. Openings are often greetings
 # ("Hi", "hey", "good morning") that skew auto-detect to the wrong language — and
 # with language unset for the whole-file pass, one wrong guess makes Whisper
@@ -417,11 +428,25 @@ _COVER_MAX_REDECODES = 12
 _COVER_MAX_SHARE     = 0.15   # of the first pass's audio, re-decoded at most
 _COVER_MIN_BUDGET_S  = 90.0   # ...but always enough for a few 30 s windows
 
+# ── The end of a stretch ─────────────────────────────────────────────────────
+# mlx_whisper decodes a clip to its very end: what is left behind the last word
+# becomes a window of its own, a second or two padded with silence, and the
+# decoder likes to fill it with the sentence before or a stock phrase. At the
+# end of a file that is rare enough; with several stretches there is such an
+# end at every change of language. Seen on real ones: the last sentence once
+# more, nine words over half a second of speech; and two windows in a row, of
+# random syllables and "Vielen Dank.", in the last 0.4 s. Nobody talks that
+# fast, so more words than this for the speech in such a remainder were not said.
+_REMAINDER_S = 5.0          # a last window shorter than this is a remainder
+_MIN_SPEECH_PER_WORD_S = 0.1
+_REPEATED_WORDS = 4         # ...nor is it said if it repeats this much or more word for word
+
 # ── Progress ─────────────────────────────────────────────────────────────────
 # Share of the caller's 0..1 progress given to the main pass. The rest is held
 # back for the re-decodes of layers 2 and 3, whose size is only known once the
 # main pass is over; without the reserve the bar would reach the end and then
 # sit there while they run.
+_PROGRESS_LISTEN = 0.08   # finding the languages, when it has to be done
 _PROGRESS_MAIN   = 0.90
 _PROGRESS_REPAIR = 0.95   # layer 2 ends here, layer 3 takes it to 1.0
 _FRAMES_PER_SECOND = 100  # mel frames; the unit mlx_whisper's progress bar counts
@@ -512,9 +537,21 @@ class _Progress:
     def __init__(self, callback: Optional[Callable[[float], None]]) -> None:
         self._callback = callback
         self._fraction = 0.0
+        self.bounds = (0.0, 1.0)
+
+    @contextmanager
+    def share(self, lo: float, hi: float) -> Iterator[None]:
+        """What is reported inside as 0..1 is the stretch from lo to hi outside."""
+        previous = self.bounds
+        self.bounds = (lo, hi)
+        try:
+            yield
+        finally:
+            self.bounds = previous
 
     def at(self, fraction: float) -> None:
-        fraction = min(fraction, 1.0)
+        lo, hi = self.bounds
+        fraction = lo + (hi - lo) * min(fraction, 1.0)
         if self._callback is None or fraction <= self._fraction:
             return
         self._fraction = fraction
@@ -1111,12 +1148,16 @@ def transcribe(
     progress: Optional[Callable[[float], None]] = None,
     glossary: Optional[Sequence[str]] = None,
 ) -> dict:
-    """Transcribe the whole file in one continuous pass and return kept segments.
+    """Transcribe the whole file and return kept segments: in one continuous
+    pass, or one for every stretch in another language.
 
     `speech_regions` is optional VAD output (see app/vad.py). With it, the decode
-    skips long dead air at the ends, a silence-seeded repetition loop can be
-    repaired and speech that came back without words is re-decoded; without it
-    there is just the one pass.
+    skips long dead air at the ends, changes of language are found, a
+    silence-seeded repetition loop can be repaired and speech that came back
+    without words is re-decoded; without it there is just the one pass.
+
+    `language` skips all detection: everything is decoded in that language. The
+    returned "language" is the one with the most speech.
 
     `progress`, if given, is called with a fraction from 0 to 1 as the decode
     advances - from the thread transcribe() runs on, so it must be thread-safe.
@@ -1145,6 +1186,17 @@ def _transcribe(
     audio = load_audio(audio_path)          # loaded ONCE and reused
     duration = len(audio) / SAMPLE_RATE
 
+    clip = _clip_timestamps(speech_regions, duration)
+    if clip is not None:
+        logger.info("VAD: decoding %.1f-%.1fs of %.1fs", clip[0], clip[1], duration)
+    decode_start, decode_end = clip if clip else (0.0, duration)
+
+    stretches: list[Stretch] = []
+    listened = 0.0
+    if language is None and speech_regions:
+        stretches = _spoken_stretches(audio, model, speech_regions, decode_start, decode_end, report)
+        language = spoken_language.main_language(stretches, speech_regions)
+        listened = _PROGRESS_LISTEN if stretches else 0.0
     if language is None:
         language = _detect_language(audio, model, speech_regions)
 
@@ -1162,28 +1214,158 @@ def _transcribe(
     if initial_prompt:
         decode_kwargs["initial_prompt"] = initial_prompt
 
-    first_pass = dict(decode_kwargs)
-    clip = _clip_timestamps(speech_regions, duration)
-    if clip is not None:
-        logger.info("VAD: decoding %.1f-%.1fs of %.1fs", clip[0], clip[1], duration)
-        first_pass["clip_timestamps"] = clip
-    decode_start, decode_end = clip if clip else (0.0, duration)
+    def decode(start: float, end: float, code: Optional[str]) -> dict:
+        return _decode_stretch(audio, model, code, start, end, duration,
+                               speech_regions, decode_kwargs, report)
 
-    with report.decode(0.0, _PROGRESS_MAIN, decode_end - decode_start):
+    with report.share(listened, 1.0):
+        if len(stretches) > 1:
+            segments = _transcribe_stretches(stretches, language, speech_regions, decode, report)
+        else:
+            result = decode(decode_start, decode_end, language)
+            segments, language = result["segments"], result["language"]
+        report.at(1.0)
+    return {"segments": segments, "language": language}
+
+
+def _spoken_stretches(
+    audio, model: str, regions: list[tuple[float, float]],
+    start: float, end: float, report: _Progress,
+) -> list[Stretch]:
+    """app/language.py's answer, or [] if it has none. Never fails a job."""
+    try:
+        with report.share(0.0, _PROGRESS_LISTEN):
+            return spoken_language.spoken(audio, model, regions, start, end, report.at)
+    except Exception:
+        logger.warning("Could not find out where the language changes - "
+                       "decoding in one language", exc_info=True)
+        return []
+
+
+def _decode_stretch(
+    audio, model: str, language: Optional[str], start: float, end: float, duration: float,
+    regions: Optional[list[tuple[float, float]]], decode_kwargs: dict, report: _Progress,
+) -> dict:
+    """One continuous pass from `start` to `end` in one language, with the guards."""
+    first_pass = dict(decode_kwargs)
+    if start > 0.0 or end < duration:
+        first_pass["clip_timestamps"] = [start, end]
+    with report.decode(0.0, _PROGRESS_MAIN, end - start):
         result = mlx_whisper.transcribe(
             audio, path_or_hf_repo=model, language=language, **first_pass
         )
     segments = [seg for seg in result.get("segments", []) if _keep_segment(seg)]
     segments = _repair_repetition_loops(
-        audio, decode_end, model, language,
-        segments, speech_regions, decode_kwargs, report
+        audio, end, model, language,
+        segments, regions, decode_kwargs, report
     )
     # After guard 2, not before it: recitals over dead air can form the very
     # loop guard 2 exists to repair, and it has to see them to do so.
     segments = _without_glossary_echo(segments)
     segments = _fill_starved_spans(
-        audio, decode_start, decode_end, model, language,
-        segments, speech_regions, decode_kwargs, report
+        audio, start, end, model, language,
+        segments, regions, decode_kwargs, report
     )
-    report.at(1.0)
     return {"segments": segments, "language": result.get("language", language)}
+
+
+def _transcribe_stretches(
+    stretches: list[Stretch], main: str, regions: list[tuple[float, float]],
+    decode: Callable[[float, float, Optional[str]], dict], report: _Progress,
+) -> list[dict]:
+    """Decode every stretch in its own language and put the results together.
+
+    The stretches that are not in the main language go first, because each has
+    to prove itself. Over murmur and noise the model is as sure of a language
+    as over speech, and the language is usually English: 27 s of chatter after
+    an interview were "English" at over 90 %, and decoded as such they were
+    "Ch Ch Ch". A stretch without enough words for the speech in it is given
+    back to the main language, and its neighbours then run through it as if it
+    had never been there. If that happens to all of them, the recording gets
+    the one continuous pass it would have had anyway.
+    """
+    total = sum(s.end - s.start for s in stretches)
+    done = 0.0
+    decoded: dict[Stretch, list[dict]] = {}
+
+    def run(stretch: Stretch, whole: bool = False) -> list[dict]:
+        nonlocal done
+        length = stretch.end - stretch.start
+        start, end = _without_dead_air(stretch, regions)
+        # Every pass draws from the start, so that none depends on what was
+        # decoded, and perhaps thrown away, before it.
+        _sampling.key = mx.random.key(_SEED)
+        lo, hi = report.bounds
+        with report.share(lo + (hi - lo) * done / total, lo + (hi - lo) * min(1.0, (done + length) / total)):
+            segments = decode(start, end, stretch.language)["segments"]
+        done += length
+        if whole:
+            return segments
+        return _inside(_without_made_up_end(segments, end, regions), start, end)
+
+    settled: list[Stretch] = []
+    for stretch in stretches:
+        if stretch.language != main:
+            segments = run(stretch)
+            speech = _speech_seconds(regions, stretch.start, stretch.end)
+            if _count_words(segments) >= max(_COVER_MIN_WORDS, _COVER_MIN_RATE * speech):
+                decoded[stretch] = segments
+            else:
+                logger.info("%.1f-%.1fs does not decode as %r: %d word(s) for %.1fs of speech",
+                            stretch.start, stretch.end, stretch.language, _count_words(segments), speech)
+                total += stretch.end - stretch.start       # it is decoded once more
+                stretch = stretch._replace(language=main)
+        if settled and settled[-1].language == stretch.language:
+            settled[-1] = settled[-1]._replace(end=stretch.end)
+        else:
+            settled.append(stretch)
+    if len(settled) == 1:       # one language after all: nothing to join, nothing to touch
+        return run(settled[0], whole=True)
+    return [seg for stretch in settled
+            for seg in (decoded[stretch] if stretch in decoded else run(stretch))]
+
+
+def _without_made_up_end(
+    segments: list[dict], end: float, regions: list[tuple[float, float]]
+) -> list[dict]:
+    """`segments` without the last windows that were too short to say what they
+    say. There can be several, each decoding what the one before left over."""
+    while segments and segments[-1].get("seek") is not None:
+        seek = segments[-1]["seek"]
+        begins = seek / _FRAMES_PER_SECOND
+        remainder = [seg for seg in segments if seg.get("seek") == seek]
+        too_fast = (_count_words(remainder) * _MIN_SPEECH_PER_WORD_S
+                    > _speech_seconds(regions, begins, end))
+        said = "".join(seg["text"] for seg in remainder).split()
+        before = "".join(seg["text"] for seg in segments if seg.get("seek") != seek).split()
+        repeated = len(said) >= _REPEATED_WORDS and before[-len(said):] == said
+        if end - begins >= _REMAINDER_S or not (too_fast or repeated):
+            break
+        logger.info("Dropped the made-up end of a stretch at %.1fs: %r", begins,
+                    "".join(seg["text"] for seg in remainder).strip())
+        segments = [seg for seg in segments if seg.get("seek") != seek]
+    return segments
+
+
+def _without_dead_air(stretch: Stretch, regions: list[tuple[float, float]]) -> tuple[float, float]:
+    """Where to start and end the decode of a stretch: as with the whole
+    recording (_clip_timestamps), an end with a lot of dead air is trimmed."""
+    start, end = stretch.start, stretch.end
+    heard = [(s, e) for s, e in regions if e > start and s < end]
+    if heard:
+        if heard[0][0] - start >= _MIN_TRIM_S:
+            start = heard[0][0] - _CLIP_PAD_S
+        if end - heard[-1][1] >= _MIN_TRIM_S:
+            end = heard[-1][1] + _CLIP_PAD_S
+    return start, end
+
+
+def _inside(segments: list[dict], start: float, end: float) -> list[dict]:
+    """`segments` with their times held between `start` and `end`. Word times
+    are estimates and can run a little past the audio that was decoded, which
+    here would put them on top of the next stretch."""
+    def held(item: dict) -> dict:
+        return {**item, "start": min(max(item["start"], start), end), "end": min(max(item["end"], start), end)}
+
+    return [{**held(seg), "words": [held(w) for w in seg["words"]]} if seg.get("words") else held(seg)
+            for seg in segments]

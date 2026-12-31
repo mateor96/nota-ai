@@ -154,3 +154,22 @@ SAMPLE_SEGMENTS = [
         "words":   [],
     },
 ]
+
+
+@pytest.fixture
+def tiny_whisper(monkeypatch):
+    """A real mlx_whisper.Whisper with random weights, installed as the model
+    the library's transcribe() would load. What it "transcribes" is noise;
+    how the library feeds it is the real thing."""
+    import mlx.core as mx
+    from mlx_whisper.transcribe import ModelHolder as holder
+    from mlx_whisper.whisper import ModelDimensions, Whisper
+
+    mx.random.seed(0)
+    model = Whisper(ModelDimensions(
+        n_mels=80, n_audio_ctx=1500, n_audio_state=8, n_audio_head=1, n_audio_layer=1,
+        n_vocab=51865, n_text_ctx=448, n_text_state=8, n_text_head=1, n_text_layer=1,
+    ), dtype=mx.float32)
+    monkeypatch.setattr(holder, "model", model)
+    monkeypatch.setattr(holder, "model_path", "tiny-untrained")
+    return model
