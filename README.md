@@ -24,7 +24,8 @@ Handles any audio — meetings, phone calls, voice memos, interviews — without
 - **Summaries you can check** — written by a model of your choice, in the language of the recording: key points, decisions, action items and so on, each with a quote from the transcript. The app looks every quote up in the transcript; click its time to hear it. What cannot be found is marked, not shown as a quote
   - *Local:* LM Studio, Ollama
   - *Cloud:* Anthropic, OpenAI, Gemini
-- **Live recording** — record directly from any audio input (mic, BlackHole, etc.). The recording is written to the browser's storage second by second, so a reload, a crash or a closed tab does not lose it: the next time the app is opened it is offered under *Unsent recording*
+- **Call recording** — a menu bar app notices when a call starts and records both sides, also with headphones; one click, and the transcript follows by itself (macOS 14.4+, see below)
+- **Live recording** — record directly from any audio input. The recording is written to the browser's storage second by second, so a reload, a crash or a closed tab does not lose it: the next time the app is opened it is offered under *Unsent recording*
 - **Jobs survive the page** — a transcription keeps running when the page is reloaded or closed; opening the app again shows its progress, or that it is ready. Several files can be in progress at once
 - **Archive** — all past transcriptions saved locally in SQLite, accessible anytime
 - **Speaker renaming** — rename Speaker 00 / Speaker 01 to real names; persists per transcript
@@ -91,17 +92,26 @@ There is no login, so anyone who can reach that address can then read and change
 
 ## Recording calls (optional)
 
-To record both sides of a call with headphones, install [BlackHole](https://github.com/ExistentialAudio/BlackHole) — a free virtual audio device for macOS.
+The Record tab records one audio source, as every web page does. For calls there is **Nota Recorder**, a small menu bar app for macOS 14.4 or later. It records your microphone and what the computer plays at the same time, with speakers or headphones, without an audio driver and without a bot in the call.
 
-**One-time setup (~10 min):**
+```bash
+macos/build-app.sh --install      # builds and installs into ~/Applications; needs the Xcode Command Line Tools
+open ~/Applications/"Nota Recorder.app"
+```
 
-1. Install BlackHole 2ch from [existential.audio](https://existential.audio/blackhole/)
-2. Open **Audio MIDI Setup** (in `/Applications/Utilities/`)
-3. Click **+** → **Create Multi-Output Device**
-4. Check both your headphones and **BlackHole 2ch**
-5. In Google Meet (or any call tool): set the speaker output to this Multi-Output Device
+Recording for the first time, macOS asks for access to the microphone and to system audio. Allow both.
 
-After that, select **BlackHole 2ch** as the audio source in the app's Record tab and hit Start. You'll hear the call normally through your headphones; the app captures everything in the background.
+1. When a call starts in Zoom, Teams, Webex, FaceTime, Slack, Discord, WhatsApp, Signal or a browser (Google Meet), Nota Recorder asks whether to record it. **Everyone in the call has to agree first**; in many countries recording without consent is a criminal offence. *Copy consent request* puts a sentence for the chat on the clipboard
+2. The recording ends with the call, or with *Stop and Transcribe* in the menu bar. In a browser the end cannot always be told from a video in another tab: if the microphone is off for 45 seconds while the browser still plays audio, the recorder asks whether the call is over, and ends after five minutes without an answer
+3. It is transcribed like any other file and appears in the archive. If it is clear which speaker is you, you are named *Me* (*Ich* in German)
+
+- **Menu** — *Record Now* records at any time. *Record Without Asking* skips the question for the apps you choose, after a countdown you can cancel. *Start at Login* keeps the recorder at hand
+- **What is recorded** — everything the Mac plays, so also music or notification sounds during the call. The microphone is the one the call uses; if you change headsets in the middle, the recording follows
+- **Muting yourself in the call does not mute the recording.** What you say to someone in the room while muted is recorded. Use *Discard Recording…* if that must not be kept
+- **How calls are noticed** — by which app is using the microphone. No audio is captured before you say so
+- **Nothing gets lost** — a recording is written to `~/.transcribe/recordings/` while it runs and deleted only when Nota.ai has it. After a crash it is picked up on the next start. If Nota.ai is not running, the recorder starts it (output in `~/.transcribe/server.log`)
+- **The other side is missing?** macOS records silence instead of reporting a missing permission; the recorder warns you after 20 seconds. Allow it in *System Settings → Privacy & Security → Screen & System Audio Recording*
+- **Moved this folder?** Run the build script again: the app remembers where Nota.ai is. If it is on the Desktop or in Documents, macOS asks once whether the recorder may read there; it needs that to start Nota.ai
 
 ---
 
@@ -145,6 +155,7 @@ API keys are stored in the macOS Keychain (service: `nota.ai`). One key is kept,
 | Backend | FastAPI + uvicorn + SSE |
 | Storage | SQLite via `aiosqlite` (`~/.transcribe/archive.db`) |
 | Frontend | Vanilla HTML/JS |
+| Call recorder | Swift, AppKit/SwiftUI, Core Audio process tap |
 | Audio pipeline | ffmpeg (16 kHz mono WAV; for Whisper a copy with one constant gain + limiter) → VAD on the audio as recorded (decode bounds, coverage check) → Whisper |
 
 ---
@@ -154,6 +165,7 @@ API keys are stored in the macOS Keychain (service: `nota.ai`). One key is kept,
 ```bash
 uv run pytest                         # run the test suite
 uv run --with playwright pytest tests/e2e   # browser tests for the frontend (need Playwright's Chromium or Google Chrome; skipped otherwise)
+macos/test.sh                         # tests of the call recorder
 uv run python -m app.eval             # score archived transcripts for quality issues
 uv run python -m app.eval --vad       # ...also measure VAD coverage (reads the audio)
 uv run python -m app.eval --baseline quality.json   # save a baseline, then flag regressions on later runs

@@ -16,3 +16,7 @@ wheels/
 # recordings). Never commit: this repository is public.
 /tools/
 /diff_runs.txt
+
+# Swift build products of the call recorder
+/macos/.build/
+/macos/build/

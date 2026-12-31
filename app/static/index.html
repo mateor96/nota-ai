@@ -59,6 +59,15 @@
 
     <!-- Record mode -->
     <div id="record-content" style="display:none">
+      <!-- The browser records one source only. Both sides of a call need the macOS app in macos/. -->
+      <div class="call-hint" id="call-hint">
+        <div>
+          <strong>Recording a call?</strong>
+          Nota Recorder captures your microphone and the computer&rsquo;s audio together, also with headphones.
+          If nothing happens, it is not installed yet: see the README.
+        </div>
+        <a class="dl-btn" id="call-recorder-link" href="nota-recorder://show">Record a call</a>
+      </div>
       <div class="field">
         <label for="audio-device">Audio source</label>
         <select id="audio-device" class="device-select"></select>

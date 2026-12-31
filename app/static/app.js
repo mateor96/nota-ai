@@ -1224,6 +1224,16 @@ ${summary}<h1>Transcript</h1>${rows}
       return 'shown';
     }
 
+    // #entry=<id> shows that transcript. The macOS call recorder opens this
+    // address when a recording has been transcribed. The hash is removed so
+    // that a reload does not bring back an entry the user has left since.
+    function openLinkedEntry() {
+      const id = new URLSearchParams(location.hash.slice(1)).get('entry');
+      if (!id || !/^[\w-]+$/.test(id)) return;
+      history.replaceState(null, '', location.pathname + location.search);
+      openEntry(id);
+    }
+
     async function deleteEntry(evt, id) {
       evt.stopPropagation();
       const entry = evt.target.closest('.archive-entry');
@@ -2725,6 +2735,8 @@ ${summary}<h1>Transcript</h1>${rows}
     // an earlier page left behind.
     syncJobs();
     refreshRecoveryBox();
+    openLinkedEntry();
+    window.addEventListener('hashchange', openLinkedEntry);
     // Coming back to this tab: another tab may have started a job, or left a
     // recording behind, in the meantime.
     document.addEventListener('visibilitychange', () => {

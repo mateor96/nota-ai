@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>ai.nota.recorder</string>
+	<key>CFBundleName</key>
+	<string>Nota Recorder</string>
+	<key>CFBundleExecutable</key>
+	<string>NotaRecorder</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.4</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>ai.nota.recorder</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>nota-recorder</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Asked for only if the checkout is on the Desktop or in Documents. -->
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Nota Recorder starts Nota.ai from its folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Nota Recorder starts Nota.ai from its folder.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Nota Recorder records your side of a call when you start a recording.</string>
+	<!-- Without this key macOS does not ask and does not fail: the computer
+	     audio is simply recorded as silence. build-app.sh checks for it. -->
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Nota Recorder records the other side of a call when you start a recording. This also works with headphones.</string>
+</dict>
+</plist>
