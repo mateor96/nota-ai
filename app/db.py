@@ -218,6 +218,7 @@ async def save_transcription(
     audio_ext: str | None = None,
     created_at: str | None = None,
     language: str | None = None,
+    speaker_names: dict | None = None,
 ) -> None:
     duration = segments[-1]["end"] if segments else 0
     speakers = len({s["speaker"] for s in segments})
@@ -229,7 +230,8 @@ async def save_transcription(
         await db.execute(
             """INSERT INTO archive (id, filename, created_at, duration_s, speaker_count, result_json, speaker_names, audio_ext, language)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (job_id, filename, created_at, duration, speakers, json.dumps(segments), "{}", audio_ext, language),
+            (job_id, filename, created_at, duration, speakers, json.dumps(segments),
+             json.dumps(speaker_names or {}), audio_ext, language),
         )
         await _fts_upsert(db, job_id, filename, _segments_to_text(segments))
         await db.commit()
@@ -314,8 +316,8 @@ def sweep_interrupted_uploads() -> list[Path]:
     process exists yet, so every file found belongs to a job that died with a
     previous process before its failure handling could run. The original
     audio is kept like that of any other failed job. The pipeline's WAV
-    intermediates sit next to it as <upload>.wav and <upload>.diar.wav - the
-    only names here with a second dot - and are scratch: those are deleted.
+    intermediates sit next to it as <upload>.wav, <upload>.diar.wav and so on -
+    the only names here with a second dot - and are scratch: those are deleted.
     Returns where the kept uploads are now.
     """
     if not UPLOAD_DIR.is_dir():

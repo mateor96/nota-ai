@@ -9,7 +9,7 @@ import httpx
 import uuid
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -95,7 +95,13 @@ async def start_transcribe(
     file: UploadFile = File(...),
     min_speakers: Optional[int] = Query(default=None),
     max_speakers: Optional[int] = Query(default=None),
+    source: Optional[Literal["call"]] = Query(default=None),
 ):
+    """Take an audio file and transcribe it in the background.
+
+    `source=call` comes from the macOS recorder: the file holds the two sides
+    of a call in the layout described in app/call_audio.py.
+    """
     _purge_stale_jobs()
     job_id = str(uuid.uuid4())
 
@@ -135,7 +141,8 @@ async def start_transcribe(
 
     jobs[job_id] = Job(job_id, file.filename or "audio")
     background_tasks.add_task(
-        run_pipeline, job_id, str(upload_path), jobs, min_speakers, max_speakers, file.filename
+        run_pipeline, job_id, str(upload_path), jobs, min_speakers, max_speakers, file.filename,
+        **({"is_call": True} if source == "call" else {}),
     )
 
     return {"job_id": job_id}
